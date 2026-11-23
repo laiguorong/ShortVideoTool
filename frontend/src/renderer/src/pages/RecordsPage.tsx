@@ -1,8 +1,43 @@
 import { useCallback, useEffect, useState } from 'react'
 import { publishApi, type PublishRecord } from '@/api/publish'
+import { fileUrl } from '@/api/client'
 import { revealFile } from '@/api/locate'
 import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
+import { toast } from '@/components/ui/toast'
 import { Pagination } from '@/components/shared/Pagination'
+
+/** 发布记录本地视频预览弹窗：播放成品文件（不受计划发布时间限制） */
+function RecordPreviewDialog({ record, open, onOpenChange }: {
+  record: PublishRecord | null
+  open: boolean
+  onOpenChange: (v: boolean) => void
+}) {
+  const [src, setSrc] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    if (open && record?.video_local_path) {
+      fileUrl(record.video_local_path.replace(/\\/g, '/')).then((u) => { if (alive) setSrc(u) })
+    } else setSrc('')
+    return () => { alive = false }
+  }, [open, record])
+
+  if (!record) return null
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}
+      title={record.video_title || record.video_local_path.split(/[\\/]/).pop() || '视频预览'} width={520}>
+      {src ? (
+        <video src={src} className="mx-auto max-h-[70vh] w-full rounded-md bg-black" controls autoPlay
+          onError={() => toast('视频加载失败（文件缺失或格式不支持）', 'error')} />
+      ) : (
+        <div className="flex aspect-9/16 items-center justify-center rounded-md bg-muted text-muted-foreground">
+          加载中…
+        </div>
+      )}
+    </Dialog>
+  )
+}
 
 /** 发布记录页（#456 重构：6 列表 + 入参实时查询） */
 export function RecordsPage() {
@@ -13,6 +48,7 @@ export function RecordsPage() {
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [loading, setLoading] = useState(false)
+  const [previewRecord, setPreviewRecord] = useState<PublishRecord | null>(null)
 
   const load = useCallback(() => {
     setLoading(true)
@@ -65,8 +101,13 @@ export function RecordsPage() {
               const intro = r.intro_snapshot || r.publish_title
               // 「计划发布时间」：来自 publish_task_item.plan_time（v42 JOIN）；缺失退化为 publish_time
               const planTime = r.plan_time || r.publish_time
-              // 「预览」：必须拿到线上视频 ID 且明细非失败
-              const showPreview = !!r.online_video_id && r.item_status !== 'failed'
+              // 「浏览」置灰条件：计划发布时间未到 / 无线上视频 / 发布失败
+              const planTs = planTime ? new Date(planTime.replace(' ', 'T')).getTime() : NaN
+              const isFuturePlan = !Number.isNaN(planTs) && planTs > Date.now()
+              const browseDisabled = isFuturePlan || !r.online_video_id || r.item_status === 'failed'
+              const browseTip = isFuturePlan ? '计划发布时间未到，暂不能浏览'
+                : !r.online_video_id ? '尚无线上视频链接'
+                  : r.item_status === 'failed' ? '发布失败，无线上视频' : ''
               return (
                 <tr key={r.id} className="border-b border-border last:border-0 hover:bg-muted/50">
                   <td className="px-4 py-2.5 font-mono text-xs">{planTime}</td>
@@ -85,12 +126,15 @@ export function RecordsPage() {
                   <td className="px-4 py-2.5 font-mono text-xs">{r.create_time}</td>
                   <td className="px-4 py-2.5">
                     <div className="flex flex-wrap gap-1">
-                      {showPreview && window.electronAPI && (
-                        <Button variant="outline" size="sm"
+                      {window.electronAPI && (
+                        <Button variant="outline" size="sm" disabled={browseDisabled} title={browseTip}
                           onClick={() => window.electronAPI!.openExternal(
                             `https://www.douyin.com/video/${r.online_video_id}`)}>
-                          预览
+                          浏览
                         </Button>
+                      )}
+                      {!!r.video_local_path && (
+                        <Button variant="outline" size="sm" onClick={() => setPreviewRecord(r)}>预览</Button>
                       )}
                       {window.electronAPI && (
                         <Button variant="outline" size="sm"
@@ -110,6 +154,8 @@ export function RecordsPage() {
         <div className="px-4"><Pagination page={page} pageSize={pageSize} total={data.total} onChange={setPage}
           onPageSizeChange={(s) => { setPageSize(s); setPage(1) }} /></div>
       </div>
+      <RecordPreviewDialog record={previewRecord} open={!!previewRecord}
+        onOpenChange={(v) => { if (!v) setPreviewRecord(null) }} />
     </div>
   )
 }
