@@ -199,7 +199,8 @@ def test_duplicate_returns_payload_no_db_write() -> None:
     assert "payload" in dup
     payload = dup["payload"]
     # payload 字段断言
-    assert payload["task_name"].endswith("_副本")
+    assert payload["task_name"].startswith("发布任务_")
+    assert payload["task_name"] != "原任务"
     assert payload["declaration"] == "none"
     assert payload["allow_download"] is True
     assert [a["id"] for a in payload["account_snapshots"]] == ["accA"]

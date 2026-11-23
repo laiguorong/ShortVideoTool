@@ -57,13 +57,28 @@ def _parse_flexible(s: str) -> datetime:
     raise ValueError(f"时间格式无法解析：{s}（应为 yyyy-MM-dd HH:mm）")
 
 
+def _target_day() -> datetime:
+    """目标日期：当前时间未超过 5 点（00:00-04:59）用今天，达到/超过 5 点用明天。
+    与前端 PublishWizardDialog.targetDate() 口径一致。"""
+    now = datetime.now()
+    return now if now.hour < 5 else now + timedelta(days=1)
+
+
 def _default_start_end() -> tuple[str, str]:
-    """默认起始 = 明天 07:00，结束 = 明天 22:00。"""
-    tomorrow = datetime.now() + timedelta(days=1)
-    start = tomorrow.replace(hour=7, minute=0, second=0, microsecond=0)
-    end = tomorrow.replace(hour=22, minute=0, second=0, microsecond=0)
+    """默认起始 = 目标日期 07:00，结束 = 目标日期 22:00。"""
+    target_day = _target_day()
+    start = target_day.replace(hour=7, minute=0, second=0, microsecond=0)
+    end = target_day.replace(hour=22, minute=0, second=0, microsecond=0)
     return (start.strftime("%Y-%m-%d %H:%M:%S"),
             end.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def _default_task_name() -> str:
+    """统一任务名（新建/复制同口径）：发布任务_MMDD_时间戳后5位。
+    MMDD 按目标日期取；时间戳后 5 位与前端 Date.now() % 100000 对齐。"""
+    target_day = _target_day()
+    suffix = int(datetime.now().timestamp() * 1000) % 100000
+    return f"发布任务_{target_day.strftime('%m%d')}_{suffix}"
 
 
 def _serialize_per_account_json(
@@ -1881,7 +1896,7 @@ def duplicate_task(task_id: str) -> dict:
     shop_lookup = _batch_shop_basic(all_shop_ids)
     project_snapshots = [_project_payload_to_snapshot(pp, shop_lookup) for pp in projects_payload]
     payload = {
-        "task_name": f"{src['task_name']}_副本",
+        "task_name": _default_task_name(),
         "account_snapshots": account_snapshots,
         "project_snapshots": project_snapshots,
         "daily_limit_mode": src["daily_limit_mode"],

@@ -23,26 +23,38 @@ import { accountApi, type Account } from '@/api/account'
 import { type ProjectRow } from '@/api/creation'
 import { publishIntroApi, type ProjectShopItem, type VideoIntro } from '@/api/publish'
 
-/** 默认起始 = 明天 07:00 */
+/** 目标日期：当前时间未超过 5 点（00:00-04:59）用今天，达到/超过 5 点用明天。
+ * 任务名、默认起止时间、复制回填统一按此口径，避免跨零点前后不一致。 */
+function targetDate(): Date {
+  const now = new Date()
+  return now.getHours() < 5 ? now : new Date(now.getTime() + 86400000)
+}
+/** 默认起始 = 目标日期 07:00 */
 function defaultStart(): string {
-  const d = new Date(Date.now() + 86400000)
+  const d = targetDate()
   d.setHours(7, 0, 0, 0)
   return fmtLocal(d)
 }
-/** 默认结束 = 明天 22:00 */
+/** 默认结束 = 目标日期 22:00 */
 function defaultEnd(): string {
-  const d = new Date(Date.now() + 86400000)
+  const d = targetDate()
   d.setHours(22, 0, 0, 0)
   return fmtLocal(d)
 }
-/** 复制任务时把原任务的日期改为明天，但时间部分（HH:mm）保持不变。
- * 原任务是今天/昨天的过期日期——直接搬到明天；时间仍按用户当时选的（如 07:00 / 22:00）。
+/** 统一任务名（新建 / 复制共用）：发布任务_MMDD_时间戳后5位 */
+function generateTaskName(): string {
+  const d = targetDate()
+  const mmdd = `${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  return `发布任务_${mmdd}_${Date.now() % 100000}`
+}
+/** 复制任务时把原任务的日期改为目标日期，时间部分（HH:mm）保持不变。
+ * 原任务是今天/昨天的过期日期——直接搬到目标日期；时间仍按用户当时选的（如 07:00 / 22:00）。
  * 输入空字符串/格式异常时回退到 fallback。 */
-function tomorrowWithSameTime(orig: string | null | undefined, fallback: string): string {
+function sameTimeOnTargetDay(orig: string | null | undefined, fallback: string): string {
   if (!orig) return fallback
   const m = orig.match(/(\d{2}):(\d{2})/)
   if (!m) return fallback
-  const d = new Date(Date.now() + 86400000)
+  const d = targetDate()
   const yyyy = d.getFullYear()
   const mo = String(d.getMonth() + 1).padStart(2, '0')
   const dd = String(d.getDate()).padStart(2, '0')
@@ -207,7 +219,7 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     setPreview(null)
     // #290：仅「非编辑模式」或「编辑回填已完成」时才设默认名
     if (!editingTaskId) {
-      setTaskName(`发布任务_${defaultStart().slice(5, 10).replace('-', '')}_${Date.now() % 100000}`)
+      setTaskName(generateTaskName())
     }
     accountApi.list({ status: 'normal', page_size: 100 }).then((r) => setAccounts(r.list))
     // #448：改用 listPublishableProjects（带 shop_count + status='normal' + generated_idle），让 step2 能识别 0 绑店项目并禁用勾选
@@ -390,10 +402,11 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     if (accounts.length === 0 || projects.length === 0) return
 
     const p = initialPayload
-    setTaskName(p.task_name || '')
-    // 复制任务：日期改为明天，时间部分（HH:mm）保持原值不变——避免原任务日期已过期
-    setStartTime(tomorrowWithSameTime(p.start_time, defaultStart()))
-    setEndTime(tomorrowWithSameTime(p.end_time, defaultEnd()))
+    // 任务名统一生成（新建/复制同口径）；后端 payload 的 _副本 名不再沿用
+    setTaskName(generateTaskName())
+    // 复制任务：日期改为目标日期，时间部分（HH:mm）保持原值不变——避免原任务日期已过期
+    setStartTime(sameTimeOnTargetDay(p.start_time, defaultStart()))
+    setEndTime(sameTimeOnTargetDay(p.end_time, defaultEnd()))
     setScheduleMode(p.schedule_mode || 'balanced')
     setFixedIntervalMin(p.fixed_interval_min ?? 10)
     setBalancedStepMin(p.balanced_step_min ?? 60)
