@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { materialApi, type Category, type Material, type VideoPullTask } from '@/api/material'
 import { accountApi, type AvailableAccount } from '@/api/account'
-import { fileUrl, request } from '@/api/client'
+import { fileUrl } from '@/api/client'
+import { revealFile } from '@/api/locate'
 import { Button } from '@/components/ui/button'
 import { PullTaskDialog, PullTaskPanel, UserPullTaskDialog } from '@/components/shared/PullTaskManager'
 import { Dialog, ConfirmDialog } from '@/components/ui/dialog'
@@ -246,14 +247,7 @@ function MaterialDetailDialog({ material, open, onOpenChange, onMoveCategory, on
   // 音乐素材：详情字段按音乐语境展示（隐藏分辨率/互动数，标签换原声/音频字眼）
   const isMusic = material.type === 'music'
   /** 打开素材文件所在目录（Electron shell） */
-  const openDir = async () => {
-    if (!window.electronAPI) { toast('仅桌面端支持打开目录', 'error'); return }
-    try {
-      const r = await request<{ abs_path: string; exists: boolean }>(`/materials/${material.id}/abs-path`)
-      if (r.exists) window.electronAPI.openPath(r.abs_path)
-      else toast('文件不存在', 'error')
-    } catch (e) { toast((e as Error).message, 'error') }
-  }
+  const openDir = () => revealFile(`/materials/${material.id}/abs-path`)
   /** 详情字段行 */
   const Row = ({ label, children }: { label: string; children: React.ReactNode }) => (
     <div className="flex items-start gap-3 py-1.5 text-sm">

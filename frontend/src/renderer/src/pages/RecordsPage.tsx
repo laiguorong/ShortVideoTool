@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { publishApi, type PublishRecord } from '@/api/publish'
-import { request } from '@/api/client'
+import { revealFile } from '@/api/locate'
 import { Button } from '@/components/ui/button'
 import { Pagination } from '@/components/shared/Pagination'
-import { toast } from '@/components/ui/toast'
 
 /** 发布记录页（#456 重构：6 列表 + 入参实时查询） */
 export function RecordsPage() {
@@ -95,14 +94,7 @@ export function RecordsPage() {
                       )}
                       {window.electronAPI && (
                         <Button variant="outline" size="sm"
-                          onClick={async () => {
-                            try {
-                              const resp = await request<{ abs_path: string; exists: boolean }>(
-                                `/publish/records/${r.id}/abs-path`)
-                              if (resp.exists) window.electronAPI!.openPath(resp.abs_path)
-                              else toast('成品文件不存在', 'error')
-                            } catch (e) { toast((e as Error).message, 'error') }
-                          }}>定位</Button>
+                          onClick={() => revealFile(`/publish/records/${r.id}/abs-path`, '成品文件不存在')}>定位</Button>
                       )}
                     </div>
                   </td>

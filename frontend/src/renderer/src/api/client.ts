@@ -145,3 +145,16 @@ export interface ApiResp<T = unknown> {
   message: string
   data: T | null
 }
+
+/**
+ * 拆信封请求：request() 返回完整 ApiResp，本方法只取 data。
+ * 用于「定位」这类直接读业务字段的按钮——曾因漏写 .data 导致 exists 恒为 undefined，
+ * 文件明明存在却永远提示「文件不存在」。新代码读业务字段请统一用本方法。
+ */
+export async function requestData<T>(path: string, options?: RequestInit): Promise<T> {
+  const resp = await request<ApiResp<T>>(path, options)
+  if (resp?.data == null) {
+    throw new ApiError('接口未返回数据', 200, 'business')
+  }
+  return resp.data
+}

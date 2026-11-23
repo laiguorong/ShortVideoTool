@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom'
 import { creationApi, type Project, type ProjectRow, type Shot, type Clip, type GeneratedVideo, type BgmItem } from '@/api/creation'
 import { publishIntroApi } from '@/api/publish'
-import { fileUrl, request } from '@/api/client'
+import { fileUrl } from '@/api/client'
+import { revealFile } from '@/api/locate'
 import { materialApi, type Material, type Category } from '@/api/material'
 import { Button } from '@/components/ui/button'
 import { Dialog, ConfirmDialog } from '@/components/ui/dialog'
@@ -2249,13 +2250,7 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
                     <Button variant="outline" size="sm" onClick={() => setPreviewVideo(v)}>预览</Button>
                     {window.electronAPI && (
                       <Button variant="outline" size="sm"
-                        onClick={async () => {
-                          try {
-                            const r = await request<{ abs_path: string; exists: boolean }>(`/creation/videos/${v.id}/abs-path`)
-                            if (r.exists) window.electronAPI!.openPath(r.abs_path)
-                            else toast('文件不存在', 'error')
-                          } catch (e) { toast((e as Error).message, 'error') }
-                        }}>
+                        onClick={() => revealFile(`/creation/videos/${v.id}/abs-path`)}>
                         定位
                       </Button>
                     )}
