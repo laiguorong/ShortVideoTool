@@ -140,7 +140,8 @@ def list_accounts(status: str = "", keyword: str = "", page: int = 1, page_size:
         params += [f"%{keyword}%"] * 3
     result = d.query_page(
         f"SELECT id, douyin_id, nickname, avatar, remark, status, "
-        f"last_login_time, fan_count, work_count, create_time FROM account {where} ORDER BY create_time DESC",
+        f"last_login_time, fan_count, work_count, create_time, daily_publish_limit "
+        f"FROM account {where} ORDER BY create_time DESC",
         tuple(params), page, page_size)
     # #504：avatar 字段可能指向已被清理/下载失败的本地文件 → 前端 404 显示裂图。
     # 返回前校验文件存在，不存在则置空（前端显示占位首字母头像）。
@@ -459,6 +460,18 @@ def update_remark(account_id: str, remark: str) -> None:
     if not row:
         raise HTTPException(status_code=404, detail="账号不存在")
     d.update_by_id("account", account_id, {"remark": remark})
+
+
+def update_daily_limit(account_id: str, limit: int) -> None:
+    """编辑账号每天发布数量上限（#account-daily-limit）。
+
+    范围 1-75 由 Pydantic（UpdateDailyLimitRequest）校验；此处只做存在性校验。
+    """
+    d = get_db()
+    row = d.query_one("SELECT id FROM account WHERE id=? AND deleted=0", (account_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    d.update_by_id("account", account_id, {"daily_publish_limit": limit})
 
 
 def toggle_disable(account_id: str, disabled: bool) -> None:

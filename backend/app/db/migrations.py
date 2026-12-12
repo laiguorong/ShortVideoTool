@@ -970,6 +970,22 @@ MIGRATIONS: list[tuple[int, str]] = [
         -- DDL block 仅注释，幂等补列在 _apply_v47。
         """,
     ),
+    (
+        48,
+        """
+        -- ============ v48 #account-daily-limit 账号每天发布数量上限 ============
+        -- 新增 account.daily_publish_limit INTEGER NOT NULL DEFAULT 75 —— 该账号每天
+        -- 最多发布多少条（抖音侧风控上限的本地约束）。
+        -- 用途：
+        --   • 账号管理页表格展示 + 编辑（PUT /accounts/{id}/daily-limit）
+        --   • 发布向导第 5 步「发布模式」默认回显：
+        --       全局模式 = 所选账号 daily_publish_limit 的最小值
+        --       分账号模式 = 各账号自己的 daily_publish_limit
+        --     （前端算好随现有 daily_limit_* 字段提交，排期引擎与任务快照语义不变）
+        -- 默认 75：与向导现有默认上限一致，存量账号迁移后行为零变化。
+        -- DDL block 仅注释，幂等补列在 _apply_v48。
+        """,
+    ),
 ]
 
 
@@ -1018,6 +1034,8 @@ def migrate(database) -> int:
             _apply_v46(database)
         elif version == 47:
             _apply_v47(database)
+        elif version == 48:
+            _apply_v48(database)
         else:
             database.executescript(ddl)
         database.set_user_version(version)
@@ -1689,4 +1707,28 @@ def _apply_v47(database) -> None:
             )
             AND publish_count = 0
             """
+        )
+
+
+def _apply_v48(database) -> None:
+    """v48：#account-daily-limit 账号每天发布数量上限。
+
+    新增 account.daily_publish_limit INTEGER NOT NULL DEFAULT 75 —— 该账号每天最多
+    发布多少条。用途：账号管理页展示/编辑；发布向导第 5 步「发布模式」默认回显
+    （全局 = 所选账号最小值，分账号 = 各自值），用户可在向导内临时覆盖。
+
+    实施（幂等）：
+    1. 给 account 表 ADD COLUMN daily_publish_limit INTEGER NOT NULL DEFAULT 75
+       —— DEFAULT 75 与向导现有默认上限一致，存量账号迁移后行为零变化。
+
+    语义边界：
+    • 任务创建时按当时账号字段值快照进 daily_limit_*（前端算好提交，后端排期
+      引擎与任务表结构不变）；任务创建后再改账号字段不影响已建任务。
+    • 编辑/复制任务回填仍以任务里存的旧值为准（用户拍板，2026-12-12）。
+    """
+    if not _has_table(database, "account"):
+        return
+    if not _has_column(database, "account", "daily_publish_limit"):
+        database.execute(
+            "ALTER TABLE account ADD COLUMN daily_publish_limit INTEGER NOT NULL DEFAULT 75"
         )

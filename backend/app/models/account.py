@@ -32,6 +32,11 @@ class UpdateRemarkRequest(BaseModel):
     remark: str = Field(min_length=0, max_length=50, description="新备注名")
 
 
+class UpdateDailyLimitRequest(BaseModel):
+    """编辑账号每天发布数量上限（#account-daily-limit）。"""
+    limit: int = Field(ge=1, le=75, description="每天最多发布条数（1-75，与向导上限一致）")
+
+
 class ToggleDisableRequest(BaseModel):
     """账号启停。"""
     disabled: bool = Field(description="True 停用 / False 恢复")

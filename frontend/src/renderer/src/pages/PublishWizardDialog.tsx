@@ -157,6 +157,15 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
       balancedStepMin: number
     }
   >>({})
+  // #account-daily-limit：编辑/复制回填过的任务，不再用账号字段覆盖任务里的旧上限
+  // （用户拍板：回填保持任务存的旧值；仅新建任务按账号字段回显默认值）
+  const limitsFromTaskRef = useRef(false)
+  // 每次渲染同步最新 selAccounts，供下面按 id 集合变化触发的 effect 安全读取
+  const selAccountsRef = useRef<Account[]>([])
+  selAccountsRef.current = selAccounts
+  // 所选账号 id 集合指纹——只有真正增删账号才触发默认上限重算，
+  // 避免 step1 里任何点击（引用变化但集合不变）冲掉用户手改的值
+  const selAccountIdsKey = selAccounts.map((a) => a.id).join(',')
   const [startTime, setStartTime] = useState(defaultStart())
   const [endTime, setEndTime] = useState(defaultEnd())
   // #calc_mode：计算模式（固定间隔 / 均衡间隔）—— 全局模式专用（per_account 模式按行）
@@ -209,6 +218,7 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
       setProjectSource('project')
       setEditingTaskIdHandled(null)  // #290：清回填标记
       setInitialPayloadHandled(null)  // #453：清复制模式回填标记，避免重复复制同一源命中缓存
+      limitsFromTaskRef.current = false  // #account-daily-limit：清回填标记，下次打开恢复按账号字段回显
       setManualIntroTexts({})  // 视频简介-按项目一一对应：清手动 intro
       // #review-fix-2：dialog 关闭时中断未完成的批量扫描
       scanCtrlRef.current?.abort()
@@ -242,6 +252,8 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     if (accounts.length === 0 || projects.length === 0) return
     publishApi.getTaskDetail(editingTaskId)
       .then((detail) => {
+        // #account-daily-limit：编辑回填 = 以任务旧值为准，先立标记挡住账号字段覆盖
+        limitsFromTaskRef.current = true
         // 基本字段
         setTaskName(detail.task_name)
         setStartTime(detail.start_time || defaultStart())
@@ -402,6 +414,8 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     if (accounts.length === 0 || projects.length === 0) return
 
     const p = initialPayload
+    // #account-daily-limit：复制回填 = 沿用源任务旧值，先立标记挡住账号字段覆盖
+    limitsFromTaskRef.current = true
     // 任务名统一生成（新建/复制同口径）；后端 payload 的 _副本 名不再沿用
     setTaskName(generateTaskName())
     // 复制任务：日期改为目标日期，时间部分（HH:mm）保持原值不变——避免原任务日期已过期
@@ -698,21 +712,38 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     if (changed) setProjectDraft(next)
   }, [projShops])
 
+  // #account-daily-limit：新建任务时，全局「每天上限」默认回显 = 所选账号字段的最小值。
+  // - 仅在所选账号 id 集合真正变化时重算（手改值在集合不变时保留）
+  // - 编辑/复制回填（limitsFromTaskRef）不覆盖，保持任务旧值（用户拍板）
+  // - 所选账号字段全缺失时不动（保持 75 默认）
+  useEffect(() => {
+    if (!open || limitsFromTaskRef.current) return
+    if (!selAccountIdsKey) return
+    const byId = new Map(selAccountsRef.current.map((a) => [a.id, a]))
+    const limits = selAccountIdsKey.split(',')
+      .map((id) => byId.get(id)?.daily_publish_limit)
+      .filter((n): n is number => typeof n === 'number' && n >= 1)
+    if (limits.length === 0) return
+    setDailyLimitGlobal(Math.min(...limits))
+  }, [open, selAccountIdsKey])
+
   // R31 修：模式切换或 selAccounts 变化都同步 per_account 表
   // #596：per_account 扩为 { limit, scheduleMode, fixedIntervalMin, balancedStepMin } record；
-  // - 新账号：默认值 limit=dailyLimitGlobal, scheduleMode=balanced, fixed=10, balanced=60
+  // - 新账号：#account-daily-limit 默认 limit=该账号 daily_publish_limit（缺失回退全局值）
   // - 已有账号：保留原值（来回切不破坏用户已输入）
   // - global 模式不写 per_account（UI 不展示；data 残留无副作用）
   useEffect(() => {
     if (dailyLimitMode !== 'per_account') return
     setDailyLimitPerAccount((prev) => {
       const next = { ...prev }
-      const defaultLimit = dailyLimitGlobal >= 1 ? dailyLimitGlobal : 75
+      const fallback = dailyLimitGlobal >= 1 ? dailyLimitGlobal : 75
       for (const a of selAccounts) {
         const cur = next[a.id]
         if (!cur) {
           next[a.id] = {
-            limit: defaultLimit,
+            limit: typeof a.daily_publish_limit === 'number' && a.daily_publish_limit >= 1
+              ? a.daily_publish_limit
+              : fallback,
             scheduleMode: 'balanced',
             fixedIntervalMin: 10,
             balancedStepMin: 60,
@@ -1567,10 +1598,18 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
                     )}
                   </label>
                 </div>
+                {/* #account-daily-limit：全局默认值来源提示（可手动改） */}
+                <p className="text-xs text-muted-foreground">
+                  默认取所选账号「每天上限」的最小值（可在账号管理页设置），可手动修改。
+                </p>
               </div>
             ) : (
               /* 分账号：表（账号 \| 每天上限 \| 计算模式 select \| 间隔 input） */
-              <div className="mt-2 overflow-auto rounded-md border border-border">
+              <div className="mt-2 space-y-1.5">
+                <p className="text-xs text-muted-foreground">
+                  每行默认取该账号的「每天上限」（可在账号管理页设置），可手动修改。
+                </p>
+                <div className="overflow-auto rounded-md border border-border">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b text-left text-xs text-muted-foreground">
@@ -1645,6 +1684,7 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
                     })}
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
           </div>

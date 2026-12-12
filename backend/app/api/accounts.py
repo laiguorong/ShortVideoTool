@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.models.account import (AddAccountRequest, ReloginRequest,
                                 ToggleDisableRequest, UpdateRemarkRequest,
+                                UpdateDailyLimitRequest,
                                 LoginWindowRequest)
 from app.models.common import ok
 from app.services import account_service
@@ -157,6 +158,17 @@ def update_remark(account_id: str, req: UpdateRemarkRequest):
     """编辑备注名。"""
     # 业务 ValueError(账号不存在) 走 service raise HTTPException(404) → 全局 handler → 404 信封
     account_service.update_remark(account_id, req.remark)
+    return ok({"ok": True})
+
+
+@router.put("/{account_id}/daily-limit", summary="编辑账号每天发布数量上限")
+def update_daily_limit(account_id: str, req: UpdateDailyLimitRequest):
+    """编辑账号每天发布数量上限（#account-daily-limit）。
+
+    发布向导第 5 步「发布模式」以此为默认回显：全局取所选账号最小值、分账号取各自值。
+    仅影响新建任务的默认值；已建任务用创建时的快照。
+    """
+    account_service.update_daily_limit(account_id, req.limit)
     return ok({"ok": True})
 
 

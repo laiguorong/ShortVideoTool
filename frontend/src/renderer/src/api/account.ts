@@ -12,6 +12,8 @@ export interface Account {
   fan_count: number | null
   work_count: number | null
   create_time: string
+  /** 每天发布数量上限（#account-daily-limit，1-75，默认 75） */
+  daily_publish_limit: number
 }
 
 /** 有 profile 的账号（用于选品任务创建） */
@@ -113,6 +115,15 @@ export const accountApi = {
     const r = await request<ApiResp<{ ok: boolean }>>(
       `/accounts/${id}/remark`,
       { method: 'PUT', body: JSON.stringify({ remark }) },
+    )
+    return r.data!
+  },
+
+  /** 编辑每天发布数量上限（#account-daily-limit，1-75） */
+  updateDailyLimit: async (id: string, limit: number): Promise<{ ok: boolean }> => {
+    const r = await request<ApiResp<{ ok: boolean }>>(
+      `/accounts/${id}/daily-limit`,
+      { method: 'PUT', body: JSON.stringify({ limit }) },
     )
     return r.data!
   },

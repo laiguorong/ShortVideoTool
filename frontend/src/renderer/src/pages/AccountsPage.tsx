@@ -277,6 +277,75 @@ function EditRemarkDialog({ account, open, onOpenChange, onDone }: {
   )
 }
 
+/** 编辑每天发布数量上限弹窗（#account-daily-limit；与备注弹窗同模式） */
+function EditDailyLimitDialog({ account, open, onOpenChange, onDone }: {
+  account: Account | null
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  onDone: () => void
+}) {
+  const [limit, setLimit] = useState(75)
+
+  // 弹窗每次打开时，用当前账号上限初始化输入框
+  useEffect(() => {
+    if (open) setLimit(account?.daily_publish_limit ?? 75)
+  }, [open, account])
+
+  const submit = async () => {
+    if (!account) return
+    const v = parseInt(String(limit), 10)
+    if (Number.isNaN(v) || v < 1) {
+      toast('每天上限不能为空，已自动设为 75', 'info')
+      setLimit(75)
+      return
+    }
+    if (v > 75) {
+      toast('每天上限不能超过 75', 'info')
+      setLimit(75)
+      return
+    }
+    try {
+      await accountApi.updateDailyLimit(account.id, v)
+      toast('每天上限已更新', 'success')
+      onOpenChange(false)
+      onDone()
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`每天发布上限：${account?.nickname || account?.douyin_id || ''}`}
+      footer={
+        <>
+          <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>取消</Button>
+          <Button size="sm" onClick={submit}>保存</Button>
+        </>
+      }
+    >
+      <div className="space-y-2">
+        <input
+          type="number" min={1} max={75}
+          className="h-9 w-full rounded-md border border-border bg-white px-3 text-sm focus:border-accent focus:outline-none"
+          value={Number.isNaN(limit) ? '' : limit}
+          onChange={(e) => {
+            const v = parseInt(e.target.value, 10)
+            setLimit(Number.isNaN(v) ? 0 : v)
+          }}
+          autoFocus
+        />
+        <p className="text-xs text-muted-foreground">
+          该账号每天最多发布 1-75 条。新建发布任务时，「发布模式」会以此为默认值（全局取所选账号中的最小值，分账号取各自值），可在向导中临时修改。
+        </p>
+      </div>
+    </Dialog>
+  )
+}
+
+
 /** 账号管理页（界面交互设计 9.3.1） */
 export function AccountsPage() {
   const [data, setData] = useState<{ list: Account[]; total: number }>({ list: [], total: 0 })
@@ -288,6 +357,7 @@ export function AccountsPage() {
   const [addOpen, setAddOpen] = useState(false)
   const [reloginTarget, setReloginTarget] = useState<Account | null>(null)
   const [editTarget, setEditTarget] = useState<Account | null>(null)
+  const [limitTarget, setLimitTarget] = useState<Account | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null)
   // 正在检测的账号 ID 集合（多个账号并发检测时单独 disabled）
   const [checkingIds, setCheckingIds] = useState<Set<string>>(new Set())
@@ -404,6 +474,7 @@ export function AccountsPage() {
               <th className="px-4 py-2.5 font-medium">平台账号</th>
               <th className="px-4 py-2.5 font-medium">平台号</th>
               <th className="px-4 py-2.5 font-medium">备注名</th>
+              <th className="px-4 py-2.5 font-medium">每天上限</th>
               <th className="px-4 py-2.5 font-medium">状态</th>
               <th className="px-4 py-2.5 font-medium">最近登录时间</th>
               <th className="px-4 py-2.5 font-medium">创建时间</th>
@@ -443,6 +514,17 @@ export function AccountsPage() {
                       设置备注
                     </button>
                   )}
+                </td>
+                {/* 每天发布数量上限：点击编辑（#account-daily-limit） */}
+                <td className="px-4 py-2.5">
+                  <button
+                    className="group flex items-center gap-1.5 text-left hover:text-accent"
+                    onClick={() => setLimitTarget(acc)}
+                    title="修改每天发布上限"
+                  >
+                    <span>每天 {acc.daily_publish_limit ?? 75} 条</span>
+                    <span className="text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100">✎</span>
+                  </button>
                 </td>
                 {/* 状态：正常带"检测"；失败带"检测 + 重新登录"；停用不带操作按钮。
                     失败也提供"检测"：cookie 可能在外被改回 / 临时恢复，先检测能省一次重新登录 */}
@@ -499,7 +581,7 @@ export function AccountsPage() {
             ))}
             {!loading && data.list.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-4 py-12 text-center text-muted-foreground">
+                <td colSpan={8} className="px-4 py-12 text-center text-muted-foreground">
                   暂无账号，点击右上「添加账号」开始
                 </td>
               </tr>
@@ -514,6 +596,7 @@ export function AccountsPage() {
       <AddAccountDialog open={addOpen} onOpenChange={setAddOpen} onAdded={load} />
       <ReloginDialog account={reloginTarget} open={!!reloginTarget} onOpenChange={(v) => !v && setReloginTarget(null)} onDone={load} />
       <EditRemarkDialog account={editTarget} open={!!editTarget} onOpenChange={(v) => !v && setEditTarget(null)} onDone={load} />
+      <EditDailyLimitDialog account={limitTarget} open={!!limitTarget} onOpenChange={(v) => !v && setLimitTarget(null)} onDone={load} />
       <ConfirmDialog
         open={!!deleteTarget}
         onOpenChange={(v) => !v && setDeleteTarget(null)}
