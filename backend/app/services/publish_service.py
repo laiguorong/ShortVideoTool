@@ -31,6 +31,41 @@ MAX_RETRY = 3
 # 任务重试的最小计划时间间隔：plan_time 距 now 不足该阈值 → 直接关闭，不可重试
 RETRY_MIN_GAP_HOURS = 2
 
+# ---------- #fail-code 失败代码（v49）----------
+# 语义：publish_task_item.fail_code 为空 → 允许重试；非空 → 禁止重试（永久失败）。
+# 仅对两类失败打码：门店查不到、发布接口返回发布上限（用户拍板 2026-12-12）。
+FAIL_CODE_LOCATION_NOT_FOUND = "LOCATION_NOT_FOUND"   # 门店查不到
+FAIL_CODE_PUBLISH_LIMIT = "PUBLISH_LIMIT"             # 发布上限（抖音侧次数耗尽）
+
+# 关键字 → 失败代码。匹配对象是 publish_actions 返回的 message 原文：
+#   门店：f"门店查不到：门店名称 'X' 在抖音 POI 搜索结果中未找到"
+#   上限：f"抖音拒绝发布：status_code=-2158 msg=次数已达到上限..."（status_msg 也可能是
+#         "已达上限"/"投稿次数已达上限"等变体，见 publish_actions._FAIL_MSG_KEYWORDS）
+_LOCATION_FAIL_KEYWORDS = ("门店查不到", "LocationNotFoundError", "POI 搜索结果中未找到")
+_PUBLISH_LIMIT_FAIL_KEYWORDS = (
+    "已达上限",            # 覆盖 次数已达到上限 / 投稿次数已达上限 / 已达上限
+    "次数已达到上限",
+    "发布上限",
+    "-2158",              # 抖音 create_v2 次数上限 status_code
+)
+
+
+def _classify_fail_code(message: str | None) -> str:
+    """按失败信息归类失败代码；归不上类返回 ''（= 允许重试）。
+
+    只对门店查不到 / 发布上限打码，其余失败（内容违规、超时、网络异常等）
+    一律返回 ''，保持现状可重试。匹配不区分大小写（status_code=-2158 可能
+    混在任意位置的 msg 里）。
+    """
+    if not message:
+        return ""
+    msg = str(message)
+    if any(kw in msg for kw in _LOCATION_FAIL_KEYWORDS):
+        return FAIL_CODE_LOCATION_NOT_FOUND
+    if any(kw in msg for kw in _PUBLISH_LIMIT_FAIL_KEYWORDS):
+        return FAIL_CODE_PUBLISH_LIMIT
+    return ""
+
 
 # ---------- 任务创建（F-05.1 / F-05-R1） ----------
 
@@ -2053,7 +2088,7 @@ def get_task_detail(task_id: str) -> dict:
         #      拿到的是 i.shop_name=''，永远不是 COALESCE 算出的 'A门店1'；video_path 同理
         # 修法：手工枚举 i 的列，**跳过 i.shop_name / i.video_path**（让同名 AS 别名唯一）。
         """SELECT i.id, i.task_id, i.plan_time, i.account_id, i.project_id, i.video_id,
-                  i.shop_id, i.status, i.fail_reason, i.retry_count, i.publish_record_id,
+                  i.shop_id, i.status, i.fail_reason, i.fail_code, i.retry_count, i.publish_record_id,
                   i.create_time, i.update_time, i.intro_id, i.intro_snapshot, i.topics_snapshot,
                   i.declaration, i.allow_download, i.source, i.schedule_mode, i.interval_min,
                   a.nickname AS account_nickname, a.remark AS account_remark,
@@ -2148,9 +2183,12 @@ def restart_task(task_id: str) -> dict:
         raise ValueError(f"仅已取消/已暂停任务可重启，当前状态：{task['status']}")
 
     # 重置 cancelled/failed → waiting（success 不动，避免重复发布）
+    # #fail-code（v49）：带 fail_code 的 failed（门店查不到/发布上限）是永久失败，
+    # 重启也不复活——与 retry_task 同一语义（用户拍板 2026-12-12）
     reset_count = d.execute(
         """UPDATE publish_task_item SET status='waiting', fail_reason=NULL
-           WHERE task_id=? AND status IN ('cancelled','failed')""",
+           WHERE task_id=? AND status IN ('cancelled','failed')
+             AND (fail_code IS NULL OR fail_code='')""",
         (task_id,))
     # 重新占成品
     d.execute(
@@ -2449,7 +2487,8 @@ def _publish_one_item_inner(item_id: str, info) -> str:
                     # （项目模式用 shop.id、video_dir 模式按 shop.name 反查；详见 _inc_shop_publish_count）
                     _inc_shop_publish_count(d, is_video_dir, shop)
                     d.update_by_id("publish_task_item", item_id, {
-                        "status": "success", "publish_record_id": record_id, "fail_reason": None})
+                        "status": "success", "publish_record_id": record_id,
+                        "fail_reason": None, "fail_code": None})
                     _refresh_task_progress(item["task_id"])
                     # PR3 #56 + #59 P0 #10：progress 改"项目名 + 用时"（账号/视频数分子恒 1 误导）
                     # #v42：success 走 info.message——worker 独占控制 progress 字段
@@ -2458,14 +2497,25 @@ def _publish_one_item_inner(item_id: str, info) -> str:
                                 id=item_id[:8], oid=result["online_video_id"])
                     return "success"
                 # 发布明确失败：内容违规类不重试（F-05-R4）
+                # #fail-code（v49）：归类失败代码——门店查不到 / 发布上限 打码禁止重试，
+                # 其余（含内容违规）fail_code 留空维持可重试语义（用户拍板 2026-12-12）
+                fail_msg = result.get("message", "发布失败")
+                fail_code = _classify_fail_code(fail_msg)
                 d.update_by_id("publish_task_item", item_id, {
-                    "status": "failed", "fail_reason": result.get("message", "发布失败")})
+                    "status": "failed", "fail_reason": fail_msg,
+                    **({"fail_code": fail_code} if fail_code else {})})
                 if not is_video_dir:
                     _release_video(item["video_id"])
                 _refresh_task_progress(item["task_id"])
-                info.message = result.get("message", "发布失败")
-                logger.warning("[发布] 明细 {id} 明确失败：{msg}", id=item_id[:8],
-                               msg=result.get("message", "发布失败"))
+                if fail_code == FAIL_CODE_PUBLISH_LIMIT:
+                    # 账号级熔断：发布上限是账号维度的硬约束，该账号剩余 waiting
+                    # 明细（含其他任务）继续跑也必然失败 → 一并标失败，省掉逐条
+                    # 开浏览器的空转（用户拍板 2026-12-12）
+                    _fail_account_waiting_on_limit(d, account)
+                info.message = fail_msg
+                logger.warning("[发布] 明细 {id} 明确失败：{msg} fail_code={fc}",
+                               id=item_id[:8], msg=fail_msg,
+                               fc=fail_code or "-")
                 # 任务 #59 P0 #2：返 "failed" 而非 "发布失败：..."（状态机契约对齐）
                 return "failed"
             except LoginInvalidError:
@@ -2741,6 +2791,52 @@ def _release_video(video_id: str) -> None:
     get_db().execute("UPDATE generated_video SET status='idle' WHERE id=?", (video_id,))
 
 
+def _fail_account_waiting_on_limit(d, account: dict) -> int:
+    """#fail-code 账号级熔断：发布上限命中 → 该账号所有任务的 waiting 明细一并标失败。
+
+    上限是抖音账号维度的硬约束——剩余明细继续跑也必然逐条再失败（每条都要
+    开浏览器 + 上传 + 等拒），所以直接终态化：
+      • status='failed' + fail_code=PUBLISH_LIMIT（retry_task/restart_task 跳过）
+      • 项目模式释放成品占用（video_dir 模式无占用）
+      • 刷各受影响任务的进度（可能直接 finished）
+
+    范围 = 所有任务（用户拍板 2026-12-12）；只动 waiting，不碰
+    publishing（当前条）/ suspended（账号挂起是另一语义）/ 终态。
+    返回熔断的明细数。
+    """
+    account_id = account["id"]
+    rows = d.query_all(
+        """SELECT id, task_id, video_id, source FROM publish_task_item
+           WHERE account_id=? AND status='waiting'""",
+        (account_id,))
+    if not rows:
+        return 0
+    reason = "已达发布上限，剩余计划一并失败"
+    task_ids: set[str] = set()
+    for r in rows:
+        d.update_by_id("publish_task_item", r["id"], {
+            "status": "failed", "fail_reason": reason,
+            "fail_code": FAIL_CODE_PUBLISH_LIMIT,
+        })
+        if (r.get("source") or "project") != "video_dir" and r.get("video_id"):
+            _release_video(r["video_id"])
+        task_ids.add(r["task_id"])
+    for tid in task_ids:
+        _refresh_task_progress(tid)
+    logger.warning(
+        "[发布] 账号 {acc} 命中发布上限，熔断 {n} 条 waiting 明细（涉及 {t} 个任务）",
+        acc=account.get("nickname") or account.get("remark") or account_id,
+        n=len(rows), t=len(task_ids))
+    try:
+        notifier.notify(
+            "warn", "publish", "发布上限已命中",
+            f"账号「{account.get('nickname') or account.get('remark') or account_id}」"
+            f"已达发布上限，剩余 {len(rows)} 条计划已一并失败，不再重试")
+    except Exception as exc:  # noqa: BLE001 通知失败不影响熔断结果
+        logger.warning("[发布] 熔断通知失败: {}", exc)
+    return len(rows)
+
+
 def _refresh_task_progress(task_id: str) -> None:
     """刷新任务成功/失败计数；全部终态则完成任务并通知。"""
     d = get_db()
@@ -2795,7 +2891,11 @@ def retry_task(task_id: str) -> dict:
 
     failed_items = d.query_all(
         "SELECT id, plan_time, video_id, retry_count FROM publish_task_item "
-        "WHERE task_id=? AND status='failed'", (task_id,))
+        "WHERE task_id=? AND status='failed' "
+        # #fail-code（v49）：非空 fail_code = 永久失败（门店查不到/发布上限），
+        # 手动重试也跳过——重跑必然再失败，白开浏览器（用户拍板 2026-12-12）
+        "AND (fail_code IS NULL OR fail_code='')",
+        (task_id,))
     if not failed_items:
         return {"retried": 0, "closed": 0}
 

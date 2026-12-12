@@ -64,7 +64,8 @@ def test_v48_migrate_adds_column_with_default_75():
 
     migrations.migrate(db)
 
-    assert db.user_version() == 48, f"user_version 应为 48，实际 {db.user_version()}"
+    # 注意：migrate 跑到当前最新版（v48 之后已有 v49 fail-code），断言下界而非精确版本
+    assert db.user_version() >= 48, f"user_version 应 >= 48，实际 {db.user_version()}"
     assert "daily_publish_limit" in _columns(db, "account"), "v48 未加 daily_publish_limit 列"
 
     # 存量行（迁移前插入的语义 = 不带该列）默认 75

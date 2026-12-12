@@ -986,6 +986,20 @@ MIGRATIONS: list[tuple[int, str]] = [
         -- DDL block 仅注释，幂等补列在 _apply_v48。
         """,
     ),
+    (
+        49,
+        """
+        -- ============ v49 #fail-code 明细失败代码（区分可重试/禁止重试）============
+        -- 新增 publish_task_item.fail_code TEXT —— 结构化失败代码：
+        --   NULL/''  = 允许重试（网络抖动、风控冷却等瞬时失败）
+        --   非空     = 禁止重试（永久失败，retry_task / restart_task 复活时跳过）
+        -- 当前仅两类：
+        --   LOCATION_NOT_FOUND 门店查不到（抖音 POI 搜索未命中）
+        --   PUBLISH_LIMIT      发布接口返回发布上限（status_code=-2158 / msg 含"已达上限"）
+        -- PUBLISH_LIMIT 额外触发账号级熔断：该账号所有任务的 waiting 明细一并标失败。
+        -- DDL block 仅注释，幂等补列在 _apply_v49。
+        """,
+    ),
 ]
 
 
@@ -1036,6 +1050,8 @@ def migrate(database) -> int:
             _apply_v47(database)
         elif version == 48:
             _apply_v48(database)
+        elif version == 49:
+            _apply_v49(database)
         else:
             database.executescript(ddl)
         database.set_user_version(version)
@@ -1731,4 +1747,30 @@ def _apply_v48(database) -> None:
     if not _has_column(database, "account", "daily_publish_limit"):
         database.execute(
             "ALTER TABLE account ADD COLUMN daily_publish_limit INTEGER NOT NULL DEFAULT 75"
+        )
+
+
+def _apply_v49(database) -> None:
+    """v49：#fail-code 发布明细失败代码——区分可重试 / 禁止重试。
+
+    新增 publish_task_item.fail_code TEXT：
+      • NULL / '' = 允许重试（瞬时失败：网络抖动、风控冷却等）
+      • 非空      = 禁止重试（永久失败，retry_task / restart_task 复活时跳过）
+
+    当前仅两类代码（见 publish_service._classify_fail_code）：
+      • LOCATION_NOT_FOUND 门店查不到（抖音 POI 搜索未命中）
+      • PUBLISH_LIMIT      发布接口返回发布上限（-2158 / msg 含"已达上限"）
+        —— 命中后触发账号级熔断：该账号所有任务的 waiting 明细一并标失败
+
+    实施（幂等）：
+      1. publish_task_item ADD COLUMN fail_code TEXT（默认 NULL = 存量行全部可重试，
+         存量失败明细行为零变化）
+      2. 无 backfill：历史 fail_reason 是自由文本，不做关键字逆向归类（避免误标
+         导致用户手动重试被拒）。
+    """
+    if not _has_table(database, "publish_task_item"):
+        return
+    if not _has_column(database, "publish_task_item", "fail_code"):
+        database.execute(
+            "ALTER TABLE publish_task_item ADD COLUMN fail_code TEXT"
         )
