@@ -754,23 +754,113 @@ export function PublishWizardDialog({ open, onOpenChange, onCreated, editingTask
     })
   }, [dailyLimitGlobal, dailyLimitMode, selAccounts])
 
-  /** 本地校验通过则前进 step（不调后端）。向导中途不应落库。 */
+  /** 本地校验通过则前进 step（不调后端）。向导中途不应落库。
+   *  #fix-advance-resync：前进（离开该步）时以各步**显示列表**为权威重新赋值——
+   *  复制/编辑回填的账号/项目/门店/简介可能已失效（源任务数据过期），失效项直接丢弃，
+   *  页面上看得见、勾得着的才保留。候选列表尚未加载（undefined / 空数组）时跳过、不清空。
+   *  顺序：先重赋值 → 再校验 → 最后翻页；校验一律读下方局部快照（同事件内 setState
+   *  是异步的，直接读 state 拿到的还是过滤前的旧值）。video_dir 模式的目录/手动文本是
+   *  用户所填，全部跳过不动。 */
   const advanceStep = useCallback((nextStep: number) => {
+    // ---- 离开步骤 1：账号 = 与 accounts（仅 normal、页面显示列表）求交集并用列表行重建 ----
+    let accountsCur = selAccounts
+    if (nextStep > 1 && accounts.length > 0) {
+      const availMap = new Map(accounts.map((a) => [a.id, a]))
+      accountsCur = selAccounts
+        .filter((a) => availMap.has(a.id))
+        .map((a) => availMap.get(a.id)!)
+      if (accountsCur.length !== selAccounts.length) setSelAccounts(accountsCur)
+    }
     // #459：分别提示任务名空 / 账号未选（之前只笼统说「请选账号」，用户想不到任务名）
     if (nextStep > 1) {
       if (taskName.trim().length === 0) { toast('请先填写任务名', 'error'); return }
-      if (selAccounts.length === 0) { toast('请先选择账号（步骤 1）', 'error'); return }
+      if (accountsCur.length === 0) { toast('请先选择账号（步骤 1）', 'error'); return }
+    }
+
+    // ---- 离开步骤 2（项目模式）：项目 = 与页面可勾选集合（normal 且非 0 绑店）求交集 ----
+    // 与 step2 复选框的可用口径一致：disabled 的 0 绑店项目用户勾不上，回填残留一并剔除。
+    let projectsCur = selProjects
+    if (nextStep > 2 && projectSource === 'project' && projects.length > 0) {
+      const available = projects.filter((t) =>
+        (t.status ?? 'normal') === 'normal'
+        && ((t as unknown as { shop_count?: number }).shop_count ?? 0) > 0)
+      const availMap = new Map(available.map((t) => [t.id, t]))
+      projectsCur = selProjects
+        .filter((p) => availMap.has(p.id))
+        .map((p) => availMap.get(p.id)!)
+      if (projectsCur.length !== selProjects.length) setSelProjects(projectsCur)
     }
     // #413 真机 bug 修复 U8：进入 step 3 起必须先选项目（步骤 2 才选）
     // 视频简介-按项目一一对应：video_dir 模式下用 videoDirs 代替 selProjects
-    if (nextStep > 2 && projectSource === 'project' && selProjects.length === 0) {
+    if (nextStep > 2 && projectSource === 'project' && projectsCur.length === 0) {
       toast('请先选择项目（步骤 2）', 'error'); return
     }
     if (nextStep > 2 && projectSource === 'video_dir' && videoDirs.length === 0) {
       toast('请先添加成品视频目录（步骤 2）', 'error'); return
     }
+
+    // ---- 离开步骤 3 / 4（项目模式）：门店 / 简介按项目以各自候选列表为权威重建 draft ----
+    // draftNext 贯穿两段：同一事件内两次 setProjectDraft 若都基于旧 projectDraft，
+    // 后一次会覆盖前一次的改动，所以共享一份逐段累加。
+    let draftNext: Record<string, ProjectDraftState> | null = null
+    // 离开步骤 3：selectedShops = 与 projShops[pid]（已过滤 is_added=1 ∩ is_cps=1）求交集，
+    // 并用候选项重建（toShopEntry 补全 name/city/poi_id，与门店即时过滤 effect 同口径）。
+    if (nextStep > 3 && projectSource === 'project') {
+      const next: Record<string, ProjectDraftState> = { ...(draftNext ?? projectDraft) }
+      let changed = false
+      const emptied: string[] = []
+      for (const p of projectsCur) {
+        const avail = projShops[p.id]
+        if (!avail) continue  // 该店列表还没加载完 → 跳过不清空
+        const draft = next[p.id]
+        if (!draft || draft.selectedShops.length === 0) continue
+        const shopMap = new Map(avail.map((s) => [s.shop_id, s]))
+        const kept = draft.selectedShops
+          .filter((s) => shopMap.has(s.id))
+          .map((s) => toShopEntry(shopMap.get(s.id)!))
+        if (kept.length !== draft.selectedShops.length) {
+          next[p.id] = { ...draft, selectedShops: kept }
+          changed = true
+        }
+        if (kept.length === 0) emptied.push(p.title)
+      }
+      if (changed) { draftNext = next; setProjectDraft(next) }
+      // 某项目过滤后一家不剩 → 明确提示并停在第 3 步重选（与 canAdvance 拦截同结果，
+      // 但此时已重赋值，提示更早、原因更准）
+      if (emptied.length > 0) {
+        toast(`「${emptied.join('、')}」当前无可发布门店，请重新选择`, 'error')
+        return
+      }
+    }
+    // 离开步骤 4：list 模式 selectedIntrosList = 与 projIntros[pid] 求交集并用候选项重建；
+    // manual 模式（用户所填文本）不动；简介允许为空，过滤后 0 条不拦截。
+    if (nextStep > 4 && projectSource === 'project') {
+      const next: Record<string, ProjectDraftState> = { ...(draftNext ?? projectDraft) }
+      let changed = false
+      for (const p of projectsCur) {
+        if (!projIntrosLoaded[p.id]) continue  // 简介列表还没加载完 → 跳过不清空
+        const avail = projIntros[p.id]
+        if (!avail) continue
+        const draft = next[p.id]
+        if (!draft || draft.introMode !== 'list' || draft.selectedIntrosList.length === 0) continue
+        const introMap = new Map(avail.map((r) => [r.id, r]))
+        const kept = draft.selectedIntrosList
+          .filter((it) => introMap.has(it.id))
+          .map((it) => {
+            const r = introMap.get(it.id)!
+            return { id: r.id, content: r.content, topics: r.topics ?? [] }
+          })
+        if (kept.length !== draft.selectedIntrosList.length) {
+          next[p.id] = { ...draft, selectedIntrosList: kept }
+          changed = true
+        }
+      }
+      if (changed) { draftNext = next; setProjectDraft(next) }
+    }
+
     goStep(nextStep)
-  }, [selProjects, selAccounts, projects, projectDraft, projShops, taskName,
+  }, [selAccounts, accounts, selProjects, projects, projectDraft, projShops,
+       projIntros, projIntrosLoaded, toShopEntry, taskName,
        dailyLimitMode, dailyLimitGlobal, dailyLimitPerAccount, startTime, endTime,
        scheduleMode, fixedIntervalMin, balancedStepMin,
        declaration, allowDownload, projectSource, videoDirs, goStep])
