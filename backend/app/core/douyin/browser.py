@@ -124,7 +124,7 @@ _BANNER_JS_TEMPLATE = (
     "e.style.cssText='position:fixed;{css}width:fit-content;max-width:100vw;height:48px;line-height:48px;"
     "font:16px/48px sans-serif;padding:0 24px;box-sizing:border-box;"
     "background:#fef3c7;color:#92400e;border:1px solid #f59e0b;"
-    "white-space:nowrap;z-index:100;"
+    "white-space:nowrap;z-index:201;"
     "pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,.12)';"
     "e.textContent=T;}"
     "if(b.firstChild!==e)b.insertBefore(e,b.firstChild);}"
