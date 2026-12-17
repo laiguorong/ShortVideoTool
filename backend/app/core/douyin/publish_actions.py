@@ -1199,3 +1199,250 @@ def _publish_via_independent_browser(
                 "message": "发布成功"}
     return {"success": False, "online_video_id": None,
             "message": "未在 60s 内拦截到 create_v2 item_id（疑似风控或验证）"}
+
+
+# ---------- 可复用浏览器会话（2026-12-17：减少每条视频开关浏览器） ----------
+
+class PublishBrowserSession:
+    """同一账号的浏览器会话：一次 launch_persistent_context，连续发多条视频。
+
+    与 _publish_via_independent_browser 的区别：
+    - 老函数每条视频开关一次浏览器（注释：为规避同指纹短时间多次发被风控关联）；
+    - 本类把「开浏览器」提到任务层，同一账号的一条会话内连发多条，跑完统一 close。
+
+    关键约束（务必遵守）：
+    1. Playwright sync API 的 runtime/context/page 绑创建线程——open/publish_one/close
+       必须在**同一线程**调用。当前 publish 池 max_workers=1，天然满足。
+    2. 每条视频必须重新 goto 上传页 + 重置 response 日志，隔离上一条的表单残留和
+       create_v2 响应，避免误判成功/失败。
+    3. close() 必须调 context.close() 触发 profile flush；异常路径也要走到。
+    4. 同一账号不能同时存在两个会话（Chromium 同一 user_data_dir 不能并发打开）。
+       当前单线程顺序执行天然满足。
+
+    用法::
+
+        s = PublishBrowserSession(profile_dir, headless=..., account_dir=...)
+        s.open()
+        try:
+            for one in items:
+                result = s.publish_one(video_path=..., title=..., ...)
+        finally:
+            s.close()
+    """
+
+    def __init__(self, profile_dir: Path, *, headless: bool,
+                 account_dir: Path, risk_wait_seconds: int = 300):
+        self.profile_dir = Path(profile_dir)
+        self.account_dir = Path(account_dir)
+        self.headless = bool(headless)
+        self.risk_wait_seconds = risk_wait_seconds
+        # open() 之后才有值
+        self._pw = None
+        self._context = None
+        self._page = None
+        self._network_log: list[dict] = []
+        self._closed = True
+
+    def open(self) -> None:
+        """启动持久化 profile + 建页面 + 注入反自动化脚本 + 挂响应监听。
+
+        失败时抛异常（外层 worker 会 catch 并把该账号明细标失败）；调用方应保证
+        open 前有 profile（Cookies 文件），否则快速失败。
+        """
+        from playwright.sync_api import sync_playwright
+        from app.core.douyin.browser import UA, _ANTI_BOT_INIT_SCRIPT
+
+        self.account_dir.mkdir(parents=True, exist_ok=True)
+        self._pw = sync_playwright().start()
+        try:
+            self._context = self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(self.profile_dir),
+                headless=self.headless,
+                user_agent=UA,
+                viewport={"width": 1440, "height": 900},
+                locale="zh-CN",
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-features=AutomationControlled,AutomationControlledForRenderProcessHost,AutomationControlledForSwap",
+                    "--no-sandbox",
+                    "--start-maximized",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-infobars",
+                    "--disable-dev-shm-usage",
+                ],
+            )
+            self._page = self._context.new_page()
+            self._page.add_init_script(_ANTI_BOT_INIT_SCRIPT)
+            self._page.on("response", self._on_response)
+            try:
+                self._page.bring_to_front()
+            except Exception:
+                pass
+            self._closed = False
+            logger.info("[发布会话] 已打开 profile={} headless={}",
+                        self.profile_dir.name, self.headless)
+        except Exception:
+            # open 半途失败：清理已起资源，别留僵尸浏览器
+            try:
+                if self._context is not None:
+                    self._context.close()
+            except Exception:
+                pass
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception:
+                pass
+            self._context = None
+            self._page = None
+            self._closed = True
+            raise
+
+    def _on_response(self, resp) -> None:
+        """抓发布相关 POST 响应（逻辑与 _publish_via_independent_browser 一致）。"""
+        try:
+            req = resp.request
+            url = resp.url
+            if "douyin.com" not in url or req.method not in ("POST", "PUT"):
+                return
+            if not any(k in url for k in ["/create/", "/publish/", "/post/", "/upload/finish",
+                                          "/commit/", "/aweme/", "/creator-micro/data/"]):
+                return
+            text = ""
+            for _ in range(2):
+                try:
+                    text = resp.text()
+                    break
+                except Exception:
+                    try:
+                        text = resp.body().decode("utf-8", errors="ignore")
+                        break
+                    except Exception:
+                        time.sleep(1)
+            body_full = text if len(text) < 8000 else text[:6000] + "\n...[truncated]...\n" + text[-2000:]
+            sc_info = _extract_status_code(body_full)
+            self._network_log.append({
+                "url": url[:200],
+                "method": req.method,
+                "status": resp.status,
+                "body_len": len(text),
+                "body_full": body_full,
+                "sc_status_code": sc_info["status_code"] if sc_info else None,
+                "sc_status_msg": sc_info["status_msg"] if sc_info else None,
+            })
+        except Exception:
+            pass
+
+    def publish_one(self, *, video_path: Path, title: str, declaration: str,
+                    location: str, schedule: str = "",
+                    allow_save: Optional[bool] = None) -> dict:
+        """在当前会话里发布一条视频。每条重新进上传页，隔离上一条残留。
+
+        返回与 client.publish_video 一致：{"success", "online_video_id", "message"}。
+        """
+        if self._closed or self._page is None:
+            raise RuntimeError("PublishBrowserSession 未 open 或已 close")
+        page = self._page
+        # 每条视频重置：响应日志隔离（否则上一条的 create_v2 会被误判成本条成功）
+        self._network_log = []
+        holder: dict = {}
+
+        try:
+            page.goto(UPLOAD_URL, wait_until="load", timeout=60000)
+            page.wait_for_timeout(4000)
+            safe_screenshot(page, "step2_enter_upload", self.account_dir)
+            dismiss_unfinished_banner(page, self.account_dir)
+            page.wait_for_timeout(1000)
+
+            file_input = page.locator('input[type="file"]').first
+            try:
+                file_input.wait_for(state="attached", timeout=20000)
+                file_input.set_input_files(str(video_path))
+            except Exception as exc:
+                logger.error("[err] 找不到文件输入框: {}", exc)
+                holder["error"] = "no_file_input"
+                return self._result(holder)
+
+            if not wait_upload_done(page, timeout=300):
+                holder["error"] = "upload_timeout"
+                return self._result(holder)
+            safe_screenshot(page, "step2_after_upload", self.account_dir)
+
+            fill_title(page, title)
+            page.wait_for_timeout(1500)
+            set_self_declaration(page, declaration)
+            page.wait_for_timeout(1500)
+            if location:
+                try:
+                    set_location(page, location)
+                except LocationNotFoundError as loc_exc:
+                    safe_screenshot(page, "step2_location_not_found", self.account_dir)
+                    logger.error("[publish] 门店查不到: {}", loc_exc)
+                    holder["error"] = f"门店查不到：{loc_exc}"
+                    return self._result(holder)
+                page.wait_for_timeout(2000)
+            set_schedule(page, schedule)
+            page.wait_for_timeout(1500)
+            set_allow_save(page, allow_save)
+            page.wait_for_timeout(2000)
+            safe_screenshot(page, "step2_after_fill", self.account_dir)
+
+            mode = "schedule" if schedule and schedule.lower() not in ("", "now", "立即") else "now"
+            baseline = len(self._network_log)
+            online_id = click_publish_and_capture(
+                page, mode, self._network_log,
+                timeout_s=60, risk_wait_seconds=self.risk_wait_seconds)
+            if online_id:
+                holder["id"] = online_id
+            else:
+                for rec in self._network_log[baseline:]:
+                    if "aweme/create_v2" not in rec.get("url", ""):
+                        continue
+                    sc_info = None
+                    if rec.get("sc_status_code") is not None:
+                        sc_info = {"status_code": rec["sc_status_code"],
+                                   "status_msg": rec.get("sc_status_msg") or ""}
+                    else:
+                        sc_info = _extract_status_code(rec.get("body_full", ""))
+                    if _is_business_failed(sc_info):
+                        holder["error"] = (
+                            f"抖音拒绝发布：status_code={sc_info['status_code']} "
+                            f"msg={sc_info.get('status_msg', '')[:200]}"
+                        )
+                        break
+            page.wait_for_timeout(4000)
+            safe_screenshot(page, "step2_after_publish", self.account_dir)
+        except Exception as exc:
+            logger.exception("[发布会话] 流程异常: {}", exc)
+            holder["error"] = str(exc)
+        return self._result(holder)
+
+    @staticmethod
+    def _result(holder: dict) -> dict:
+        if "error" in holder:
+            return {"success": False, "online_video_id": None, "message": holder["error"]}
+        if "id" in holder:
+            return {"success": True, "online_video_id": holder["id"], "message": "发布成功"}
+        return {"success": False, "online_video_id": None,
+                "message": "未在 60s 内拦截到 create_v2 item_id（疑似风控或验证）"}
+
+    def close(self) -> None:
+        """关闭 context（flush profile 落盘）+ 停止 playwright，幂等。"""
+        if self._closed:
+            return
+        try:
+            if self._context is not None:
+                self._context.close()
+        except Exception as exc:
+            logger.warning("[发布会话] context.close 异常: {}", exc)
+        finally:
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception as exc:
+                logger.warning("[发布会话] playwright.stop 异常: {}", exc)
+            self._page = None
+            self._context = None
+            self._closed = True
+            logger.info("[发布会话] 已关闭（profile 已 flush）")

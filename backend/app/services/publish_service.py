@@ -2328,7 +2328,7 @@ def dispatch_all_waiting(task_id: str) -> int:
     return _dispatch_items(ids)
 
 
-def _publish_one_item_inner(item_id: str, info) -> str:
+def _publish_one_item_inner(item_id: str, info, session=None) -> str:
     """#455 改：单条 item 发布核心逻辑（被 _publish_one_task 循环调用，不直接 submit）。
 
     原 _publish_one_item 的完整业务：账号校验 → 标题/话题 → 上传发布 → 回查留痕。
@@ -2337,6 +2337,9 @@ def _publish_one_item_inner(item_id: str, info) -> str:
 
     状态机契约：返 "success" / "partial"（账号挂起） / "failed" / "failed"（重试耗尽）。
     用户取消抛 _TaskCancelled；外层 worker 捕获后 break 循环。
+
+    2026-12-17：session 非 None 时用 PublishBrowserSession.publish_one（同一账号会话复用，
+    不重复开关浏览器）；None 时走原 client.publish_video 路径（兼容其他调用方）。
     """
     d = get_db()
     item = d.query_one("SELECT * FROM publish_task_item WHERE id=?", (item_id,))
@@ -2431,8 +2434,9 @@ def _publish_one_item_inner(item_id: str, info) -> str:
         else:
             title = f"{video_title}_{Path(str(abs_video)).stem}"
 
-    client = get_douyin_client()
-    cookie = account_service.get_cookie(account["id"])
+    # 会话复用模式（session 非 None）：浏览器已由 worker 打开并持有，无需 client/cookie
+    client = get_douyin_client() if session is None else None
+    cookie = account_service.get_cookie(account["id"]) if session is None else ""
     logger.info("[发布] 开始发布明细 {id}：账号={acc} 门店={shop} 视频={video} source={src}",
                 id=item_id[:8], acc=account["nickname"] or account["remark"],
                 shop=shop["name"] if shop else "?",
@@ -2468,12 +2472,22 @@ def _publish_one_item_inner(item_id: str, info) -> str:
                 # poi_id 是抖音内部 ID，搜索不到会直接 fail）。视频目录模式同理。
                 # shop 可能为 None（项目模式下 shop 被软删）—— 退化为空串
                 shop_name = (shop.get("name") if shop else "") or ""
-                result = client.publish_video(
-                    cookie, str(abs_video), title, topic, shop_name,
-                    account_id=account["id"],
-                    schedule=schedule_param,
-                    allow_save=bool(item.get("allow_download")),
-                )
+                if session is not None:
+                    # 2026-12-17 会话复用：同一账号浏览器已开，连发不重开
+                    result = session.publish_one(
+                        video_path=abs_video, title=title,
+                        declaration="无需添加自主声明",
+                        location=shop_name,
+                        schedule=schedule_param,
+                        allow_save=bool(item.get("allow_download")),
+                    )
+                else:
+                    result = client.publish_video(
+                        cookie, str(abs_video), title, topic, shop_name,
+                        account_id=account["id"],
+                        schedule=schedule_param,
+                        allow_save=bool(item.get("allow_download")),
+                    )
                 if result.get("success"):
                     # #bugfix：视频目录模式先 move 到 _published/，再写 record 拿新路径
                     # 否则 record.video_local_path 存的是旧路径，「定位」按钮失效
@@ -2573,18 +2587,52 @@ def _publish_one_item_inner(item_id: str, info) -> str:
         raise
 
 
+def _open_publish_session(account: dict):
+    """为账号打开一个可复用发布会话（2026-12-17）。
+
+    失败抛异常，调用方负责降级到逐条老路径。检查项与 client.publish_video 一致：
+    profile/cookies 缺失快速失败；headless 沿用 browser_show_window 配置。
+    """
+    from app.core.douyin.publish_actions import PublishBrowserSession
+    from app.services.douyin_account import get_profile_dir, get_account_manager
+    from app.services.setting_service import load_settings
+
+    account_id = account["id"]
+    profile_dir = get_profile_dir(account_id)
+    account_dir = get_account_manager()._account_dir(account_id)
+    has_cookies = ((profile_dir / "Default" / "Network" / "Cookies").exists()
+                   or (profile_dir / "Default" / "Cookies").exists())
+    if not has_cookies:
+        raise LoginInvalidError(f"账号 {account_id} profile 缺失或 cookies 为空，请先登录")
+    try:
+        headless = not load_settings().get("browser_show_window", False)
+    except Exception:
+        headless = True
+    session = PublishBrowserSession(
+        profile_dir, headless=headless, account_dir=account_dir, risk_wait_seconds=300)
+    session.open()
+    return session
+
+
 def _publish_one_task(task_id: str, info) -> str:
-    """#455：task 维度 worker——按 plan_time 顺序逐条执行 item 直到全部 done 或取消。
+    """task 维度 worker：按账号分组顺序执行 waiting 明细直到全部 done 或取消/暂停。
 
-    旧版 _publish_one_item 每个 publish_task_item 一次 submit → publish 池任务数 = 明细数。
-    新版：每 publish_task 一次 submit，worker 内循环原子抢占 waiting item → 调 _publish_one_item_inner。
-    publish 池 max_workers=1 限制不变（跨 task 串行），UI 进度按 task 维度展示。
+    2026-12-17 优化：同账号的明细在同一条浏览器会话里连发，跑完该账号才关闭浏览器
+    （原来每条明细都开关一次浏览器，慢且扰动大）。跨账号仍严格串行，publish 池
+    max_workers=1 不变——不引入并发，避免 profile 冲突和风控关联。
 
-    进度模板："{task_name}（成功 N / 失败 M / 总 K，用时 X）"
+    执行结构：
+      取全部 waiting → 按 account_id 分组（组内保持 plan_time 升序）→
+      逐账号组：open 会话 → 组内原子抢占 + 逐条 inner → finally close 会话。
 
-    取消语义：用户取消 → _publish_one_item_inner 抛 _TaskCancelled → 外层 break 循环 + return "partial"
-    （task_service 把 info.status 设为 partial；DB 中 remaining waiting items 由 cancel_task API
-    后续批量转 cancelled，worker 不再触碰）。
+    降级：会话打开失败（profile 缺失/浏览器异常）→ session=None → inner 走原
+    client.publish_video 逐条路径，行为与改造前完全一致。
+
+    取消：raise_for_cancel 抛 _TaskCancelled → 停止处理 + finally close 会话，
+    返回 partial；剩余 waiting 由 cancel_task API 批量转 cancelled。
+    暂停：task.status != 'running' → 停止本轮，等 toggle_task 恢复唤醒。
+
+    进度模板沿用："成功 N / 失败 M / 总 K，用时 X"（worker 独占 info.progress）。
     """
     import time as _time
     d = get_db()
@@ -2598,70 +2646,22 @@ def _publish_one_task(task_id: str, info) -> str:
     any_partial = False
     any_failed = False
 
-    # #v42：worker 进入即写标准 progress——确保任务队列任何时刻（含执行中）都显示
-    # 「成功 N / 失败 M / 总 K，用时 H:MM:SS」格式；inner 内的 progress 写入全部移除
-    # 由 worker 独占控制本字段
     info.progress = f"成功 0 / 失败 0 / 总 {total}，用时 {_fmt_hms(_time.time() - start_ts)}"
 
-    while True:
-        # 顶部取消检查：每条 item 处理完都查
-        try:
-            raise_for_cancel(info)
-        except _TaskCancelled:
-            break
-
-        # #bugfix：暂停门——task.status != 'running' 时退出循环，等待 resume 唤醒。
-        # 之前 while 循环只查 item.status='waiting'，对 publish_task.status 完全无视，
-        # 导致用户点暂停后已 submit 的 worker 继续把整 task 的 waiting 跑完。
-        # 用 info.cache_task_status 缓存上一次结果，避免每条 item 多一次 round-trip；
-        # 每 3s 强刷一次（覆盖外部 toggle 后的状态变化，避免用户感知「暂停不灵」）。
+    # 暂停门缓存：每 3s 强刷一次 task.status，避免每条明细多一次 round-trip
+    def _task_running() -> bool:
         now_ts = _time.time()
-        last_check = info.cache_task_status_last_ts if hasattr(info, "cache_task_status_last_ts") else 0.0
-        cached_status = info.cache_task_status if hasattr(info, "cache_task_status") else None
-        need_refresh = (now_ts - last_check) >= 3 or cached_status is None
-        if need_refresh:
-            cur_task = d.query_one("SELECT status FROM publish_task WHERE id=?", (task_id,))
-            cached_status = cur_task["status"] if cur_task else None
-            info.cache_task_status = cached_status
+        last_check = getattr(info, "cache_task_status_last_ts", 0.0)
+        cached = getattr(info, "cache_task_status", None)
+        if (now_ts - last_check) >= 3 or cached is None:
+            cur = d.query_one("SELECT status FROM publish_task WHERE id=?", (task_id,))
+            cached = cur["status"] if cur else None
+            info.cache_task_status = cached
             info.cache_task_status_last_ts = now_ts
-        if not cached_status or cached_status != "running":
-            # paused / cancelled / deleted：worker 退出，dispatch_all_waiting 在
-            # toggle_task(paused=False) 时会主动唤醒
-            break
+        return bool(cached) and cached == "running"
 
-        # 取下一条 waiting item（plan_time 升序）
-        item = d.query_one(
-            """SELECT id FROM publish_task_item
-               WHERE task_id=? AND status='waiting'
-               ORDER BY plan_time ASC, id ASC LIMIT 1""",
-            (task_id,))
-        if not item:
-            break  # 没有 waiting → 全部 done
-
-        # 原子抢占：防止与其他 worker 并发
-        changed = d.execute(
-            "UPDATE publish_task_item SET status='publishing' WHERE id=? AND status='waiting'",
-            (item["id"],))
-        if not changed:
-            continue  # 被其他 worker 抢走，下一轮重查
-
-        # 跑单条 item（业务逻辑原样）
-        try:
-            result = _publish_one_item_inner(item["id"], info)
-        except _TaskCancelled:
-            any_partial = True
-            break
-
-        if result == "success":
-            done_count += 1
-        elif result == "partial":
-            # 账号挂起——后续 resume_suspended_items 可恢复；算部分成功
-            done_count += 1
-            any_partial = True
-        else:  # failed
-            any_failed = True
-
-        # 进度更新：task_name + 实时计数 + 用时；一次 SELECT 取三计数避免 3 次 round-trip
+    def _bump_progress():
+        nonlocal total
         counts = d.query_one(
             """SELECT
                    COUNT(*) AS total,
@@ -2670,14 +2670,101 @@ def _publish_one_task(task_id: str, info) -> str:
                FROM publish_task_item WHERE task_id=?""",
             (task_id,))
         total = counts["total"] or 0
-        success_total = counts["success_total"] or 0
-        failed_total = counts["failed_total"] or 0
-        # #v42：进度列模板改为「成功 N / 失败 M / 总 K，用时 H:MM:SS」；
-        # 任务队列 tab 直接展示 info.progress，不带 task_name 包裹避免冗余
-        info.progress = f"成功 {success_total} / 失败 {failed_total} / 总 {total}，用时 {_fmt_hms(_time.time() - start_ts)}"
+        info.progress = (f"成功 {counts['success_total'] or 0} / 失败 {counts['failed_total'] or 0} "
+                         f"/ 总 {total}，用时 {_fmt_hms(_time.time() - start_ts)}")
+
+    stop = False  # 取消/暂停后置 True，停止后续账号组
+
+    while not stop:
+        try:
+            raise_for_cancel(info)
+        except _TaskCancelled:
+            any_partial = True
+            break
+        if not _task_running():
+            break
+
+        # 取全部 waiting（plan_time 升序），按 account_id 分组；组内顺序保持 plan_time。
+        # 账号组顺序 = 各账号第一条明细的出现顺序（即最早待发时间顺序）。
+        rows = d.query_all(
+            """SELECT id, account_id FROM publish_task_item
+               WHERE task_id=? AND status='waiting'
+               ORDER BY plan_time ASC, id ASC""",
+            (task_id,))
+        if not rows:
+            break
+
+        groups: dict[str, list[str]] = {}
+        for r in rows:
+            groups.setdefault(r["account_id"], []).append(r["id"])
+
+        for acc_id, item_ids in groups.items():
+            if stop:
+                break
+            try:
+                raise_for_cancel(info)
+            except _TaskCancelled:
+                any_partial = True
+                stop = True
+                break
+            if not _task_running():
+                stop = True
+                break
+
+            # 为该账号开一条会话；账号失效或打开失败则降级逐条老路径
+            session = None
+            account = d.query_one("SELECT * FROM account WHERE id=? AND deleted=0", (acc_id,))
+            if account and account["status"] not in ("invalid", "disabled"):
+                try:
+                    session = _open_publish_session(account)
+                except Exception as exc:  # noqa: BLE001 会话失败降级，不改变原错误语义
+                    logger.warning("[发布] 账号 {} 会话打开失败，降级逐条发布：{}",
+                                   str(acc_id)[:8], exc)
+
+            try:
+                for item_id in item_ids:
+                    try:
+                        raise_for_cancel(info)
+                    except _TaskCancelled:
+                        any_partial = True
+                        stop = True
+                        break
+                    if not _task_running():
+                        stop = True
+                        break
+
+                    # 原子抢占：防止与其他 worker 并发
+                    changed = d.execute(
+                        "UPDATE publish_task_item SET status='publishing' WHERE id=? AND status='waiting'",
+                        (item_id,))
+                    if not changed:
+                        continue
+
+                    try:
+                        result = _publish_one_item_inner(item_id, info, session=session)
+                    except _TaskCancelled:
+                        any_partial = True
+                        stop = True
+                        break
+
+                    if result == "success":
+                        done_count += 1
+                    elif result == "partial":
+                        # 账号挂起——后续 resume_suspended_items 可恢复；算部分成功
+                        done_count += 1
+                        any_partial = True
+                    else:  # failed
+                        any_failed = True
+                    _bump_progress()
+            finally:
+                # 该账号全部明细处理完（或取消/暂停）→ 关闭会话 flush profile
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception as exc:  # noqa: BLE001 关闭失败不影响任务终态
+                        logger.warning("[发布] 账号 {} 会话关闭异常：{}", str(acc_id)[:8], exc)
 
     # 终态：全失败 → failed；有失败或挂起 → partial；全成功 → success
-    # 注：partial 也算 done_count=1，所以 done_count==0 + any_partial 分支不可达；仅保留失败语义
     if done_count == 0:
         return "failed"
     if any_failed or any_partial:
