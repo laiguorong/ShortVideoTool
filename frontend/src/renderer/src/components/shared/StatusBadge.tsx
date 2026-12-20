@@ -18,6 +18,8 @@ export const STATUS_LABEL: Record<string, string> = {
   running: '执行中',
   completed: '已完成',
   publishing: '发布中',
+  // 发布明细：先生成视频再发布（成品池不足时挂起）
+  pending_generate: '待生成',
   suspended: '已挂起',
   paused: '已暂停',
   success: '成功',
@@ -49,6 +51,7 @@ const STATUS_MAP: Record<string, { variant: 'success' | 'info' | 'warning' | 'da
   running: { variant: 'info' },
   completed: { variant: 'success' },
   publishing: { variant: 'info' },
+  pending_generate: { variant: 'warning' },
   suspended: { variant: 'warning' },
   paused: { variant: 'warning' },
   success: { variant: 'success' },

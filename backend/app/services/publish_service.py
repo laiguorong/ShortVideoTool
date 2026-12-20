@@ -3,6 +3,10 @@
 
 状态机（F-05-R6 / 附录 10.1）：
 明细 waiting → publishing → success / failed；waiting ⇄ suspended（账号失效挂起/恢复）；waiting → cancelled。
+
+#待生成（v50）：confirm 时成品池不够的项目，明细落 pending_generate（video_id 为空），
+发布 worker 启动时先在该项目现场生成视频、回填 video_id 并转 waiting，再走原发布流程。
+生成与发布都在发布任务内完成；取消任务只改 task.status，明细状态与视频占用均保留。
 """
 
 import json
@@ -30,6 +34,12 @@ from app.services.video_dir_service import scan_video_dir as _scan_video_dir
 MAX_RETRY = 3
 # 任务重试的最小计划时间间隔：plan_time 距 now 不足该阈值 → 直接关闭，不可重试
 RETRY_MIN_GAP_HOURS = 2
+
+# #待生成（v50）：成品池不足时明细的挂起状态；video_id 为空，发布 worker 内先生成再回填转 waiting
+ITEM_STATUS_PENDING_GENERATE = "pending_generate"
+# 现场生成失败的 fail_reason 标记——retry 据此判"该重新生成"而非"重新发布"
+# （不能仅凭 video_id 空判定：老数据/视频目录模式也可能为空，会误伤）
+_PENDING_GEN_FAIL_PREFIX = "自动生成"
 
 # ---------- #fail-code 失败代码（v49）----------
 # 语义：publish_task_item.fail_code 为空 → 允许重试；非空 → 禁止重试（永久失败）。
@@ -628,19 +638,25 @@ def confirm_task(task_id: str) -> dict:
         raise ValueError(preview.get("message") or "时间窗不足")
 
     items = preview["items"]
-    # 水量校验
-    needed = len(items)
-    project_ids_set = {it["project_id"] for it in items}
-    marks = ",".join("?" * len(project_ids_set))
-    available = d.query_one(
-        f"SELECT COUNT(*) AS c FROM generated_video WHERE project_id IN ({marks}) AND status='idle'",
-        tuple(project_ids_set))["c"]
-    if available < needed:
-        # C1 修：补充建议操作（去创作中心切割更多 / 减少每天上限 / 删除其他 draft 占用的成品）
-        raise ValueError(
-            f"可用水量不足：需 {needed} 条，可用 {available} 条，缺 {needed - available} 条。"
-            f"建议：① 减少「发布数量」；② 去「创作中心」生成更多成品；③ 取消/删除其他 draft 释放成品占用"
-        )
+    # 水量校验 #待生成 v50：与 confirm_task_direct 对齐——按项目核对可生成数能否补缺口
+    need_by_project: dict[str, int] = {}
+    for it in items:
+        pid = it["project_id"]
+        need_by_project[pid] = need_by_project.get(pid, 0) + 1
+    for pid, need_p in need_by_project.items():
+        idle_p = d.query_one(
+            "SELECT COUNT(*) AS c FROM generated_video WHERE project_id=? AND status='idle'",
+            (pid,))["c"]
+        gap = need_p - idle_p
+        if gap <= 0:
+            continue
+        gen_avail = creation_service.combination_available(pid)["available"]
+        if gen_avail < gap:
+            raise ValueError(
+                f"[水量] 项目「{pid}」需 {need_p} 条，现有成品 {idle_p} 条、可生成 {gen_avail} 条，"
+                f"合计仍缺 {gap - gen_avail} 条。请减少发布数量或补充该项目素材"
+            )
+    project_ids_set = set(need_by_project)
 
     # 按 (project_id, create_time) 顺序取用成品
     with d.transaction():
@@ -652,9 +668,8 @@ def confirm_task(task_id: str) -> dict:
                 (pid,))
         for it in items:
             pool = cursor.get(it["project_id"]) or []
-            if not pool:
-                raise ValueError(f"项目 {it['project_id']} 成品不足")
-            video = pool.pop(0)
+            # #待生成 v50：成品池空落 pending_generate，不抛错，由发布 worker 现场生成回填
+            video = pool.pop(0) if pool else None
             # 取门店名快照（#413 审查 #10：缺门店→清晰报错，不抛 KeyError）
             shop = d.query_one("SELECT * FROM shop WHERE id=? AND deleted=0", (it["shop_id"],))
             if not shop:
@@ -672,19 +687,20 @@ def confirm_task(task_id: str) -> dict:
                 "plan_time": it["plan_time"],
                 "account_id": it["account_id"],
                 "project_id": it["project_id"],
-                "video_id": video["id"],
+                "video_id": video["id"] if video else "",
                 "shop_id": it["shop_id"],
                 "intro_id": it["intro_id"],
                 "intro_snapshot": intro_row["content"] if intro_row else it["intro_content"],
                 "topics_snapshot": json.dumps(it["intro_topics"], ensure_ascii=False),
                 "declaration": task["declaration"],
                 "allow_download": task["allow_download"],
-                "status": "waiting",
+                "status": "waiting" if video else ITEM_STATUS_PENDING_GENERATE,
                 # #596：preview 阶段已带算模式 + 间隔（按账号从 cfg 写出）；老 preview 数据可能缺这俩字段 → fallback balanced 60
                 "schedule_mode": it.get("schedule_mode") or _DEFAULT_SCHEDULE_MODE,
                 "interval_min": int(it.get("interval_min") or _DEFAULT_BALANCED_STEP),
             })
-            d.execute("UPDATE generated_video SET status='occupied' WHERE id=?", (video["id"],))
+            if video:
+                d.execute("UPDATE generated_video SET status='occupied' WHERE id=?", (video["id"],))
             inserted += 1
         # #v42：status='running' 时若 started_at 仍为空则写入（first-running-at 语义）——
         # 不能用 update_by_id（仅支持 `?` 占位符），这里直接 execute 配合 COALESCE
@@ -1676,16 +1692,25 @@ def confirm_task_direct(payload: dict) -> dict:
     # 各自算到 available=N 都进入事务 → 超量占用。
     # SQLite WAL + d.transaction 串行化保证：事务内 COUNT 与 cursor 预加载同一事务上下文，原子。
     with d.transaction():
-        # 6.1 水量校验（事务内）
-        marks = ",".join("?" * len(project_ids_set))
-        available = d.query_one(
-            f"SELECT COUNT(*) AS c FROM generated_video WHERE project_id IN ({marks}) AND status='idle'",
-            tuple(project_ids_set))["c"]
-        if available < needed:
-            raise ValueError(
-                f"可用水量不足：需 {needed} 条，可用 {available} 条，缺 {needed - available} 条。"
-                f"建议：① 减少「发布数量」；② 去「创作中心」生成更多成品；③ 取消/删除其他 draft 释放成品占用"
-            )
+        # 6.1 水量校验（事务内）#待生成 v50：
+        # 旧逻辑「空闲成品总数 < 需求总数 → 报错」改为「按项目核对可生成数能否补上缺口」。
+        # 成品不够的明细落 pending_generate，发布 worker 内现场生成回填，不再阻塞建任务。
+        need_by_project: dict[str, int] = {}
+        for it in items:
+            need_by_project[it.project_id] = need_by_project.get(it.project_id, 0) + 1
+        for pid, need_p in need_by_project.items():
+            idle_p = d.query_one(
+                "SELECT COUNT(*) AS c FROM generated_video WHERE project_id=? AND status='idle'",
+                (pid,))["c"]
+            gap = need_p - idle_p
+            if gap <= 0:
+                continue
+            gen_avail = creation_service.combination_available(pid)["available"]
+            if gen_avail < gap:
+                raise ValueError(
+                    f"[水量] 项目「{pid}」需 {need_p} 条，现有成品 {idle_p} 条、可生成 {gen_avail} 条，"
+                    f"合计仍缺 {gap - gen_avail} 条。请减少发布数量或补充该项目素材"
+                )
         # 6.2 INSERT publish_task (临时 draft 状态，事务结束前 UPDATE 为 running)
         task_id = d.insert("publish_task", {
             "task_name": payload["task_name"],
@@ -1730,9 +1755,9 @@ def confirm_task_direct(payload: dict) -> dict:
         inserted = 0
         for it in items:
             pool = cursor.get(it.project_id) or []
-            if not pool:
-                raise ValueError(f"项目 {it.project_id} 成品不足")
-            video = pool.pop(0)
+            # #待生成 v50：成品池空不再抛错，落 pending_generate（video_id 空），
+            # 由发布 worker 内现场生成后回填。有成品时行为完全不变。
+            video = pool.pop(0) if pool else None
             shop_row = d.query_one("SELECT * FROM shop WHERE id=? AND deleted=0", (it.shop_id,))
             if not shop_row:
                 raise ValueError(f"门店 {it.shop_id} 不存在或已删除")
@@ -1762,19 +1787,20 @@ def confirm_task_direct(payload: dict) -> dict:
                 "plan_time": it.plan_time,
                 "account_id": it.account_id,
                 "project_id": it.project_id,
-                "video_id": video["id"],
+                "video_id": video["id"] if video else "",
                 "shop_id": it.shop_id,
                 "intro_id": it.intro_id,
                 "intro_snapshot": intro_content_snapshot,
                 "topics_snapshot": json.dumps(it.intro_topics, ensure_ascii=False),
                 "declaration": declaration,
                 "allow_download": 1 if allow_download else 0,
-                "status": "waiting",
+                "status": "waiting" if video else ITEM_STATUS_PENDING_GENERATE,
                 # #596：明细行存算模式 + 间隔（per_account 模式取该账号的；global 模式取顶层）
                 "schedule_mode": item_mode,
                 "interval_min": item_interval,
             })
-            d.execute("UPDATE generated_video SET status='occupied' WHERE id=?", (video["id"],))
+            if video:
+                d.execute("UPDATE generated_video SET status='occupied' WHERE id=?", (video["id"],))
             inserted += 1
         # 6.5 UPDATE status='running'（事务结束前最后一次写）
         # #v42：首次进入 running 时写 started_at；用 execute + COALESCE（update_by_id 仅支持 ? 占位符）
@@ -2134,19 +2160,16 @@ def toggle_task(task_id: str, paused: bool) -> dict:
 
 
 def cancel_task(task_id: str) -> int:
-    """取消任务：未执行明细置 cancelled 并释放成品占用。
+    """取消任务：只把 task.status 改 cancelled，明细状态与成品占用全部保留。
+
+    #待生成 v50（用户拍板 2026-12-18）：取消时明细不再批量置 cancelled、成品不再
+    释放——明细保留最后状态，待生成明细仍是待生成、成品占用原样保留。
 
     #bugfix：同时 request_cancel task_service 让 worker 抛 _TaskCancelled 退出 publish 池。
     否则 worker 仍在 while 循环占用 task_id 引用，后续 dispatch 会再起一个新 worker，
     → publish 池任务翻倍 + info.progress 双写乱
     """
     d = get_db()
-    pending = d.query_all(
-        "SELECT id, video_id FROM publish_task_item WHERE task_id=? AND status IN ('waiting','suspended')",
-        (task_id,))
-    for item in pending:
-        d.update_by_id("publish_task_item", item["id"], {"status": "cancelled"})
-        d.execute("UPDATE generated_video SET status='idle' WHERE id=?", (item["video_id"],))
     d.update_by_id("publish_task", task_id, {"status": "cancelled"})
     # 让 worker 自查 cancel_requested 后停止（_publish_one_task while 循环抛 _TaskCancelled break）
     try:
@@ -2155,7 +2178,7 @@ def cancel_task(task_id: str) -> int:
             logger.info("[cancel] task={} worker 已请求退出", task_id[:8])
     except Exception as exc:  # noqa: BLE001
         logger.warning("[cancel] request_cancel 异常: {} task={}", exc, task_id[:8])
-    return len(pending)
+    return 0
 
 
 def restart_task(task_id: str) -> dict:
@@ -2319,9 +2342,13 @@ def dispatch_all_waiting(task_id: str) -> int:
     cur_task = d.query_one("SELECT status FROM publish_task WHERE id=? AND deleted=0", (task_id,))
     if not cur_task or cur_task["status"] != "running":
         return 0
+    # #待生成 v50：把 pending_generate 一并纳入派发——否则全为待生成明细的任务
+    # 一条都 submit 不到，worker 永远不启动，生成阶段没机会跑。
+    # _dispatch_items 只按 task_id 去重 submit，不翻转明细状态，故带入安全；
+    # worker 内 _publish_one_task 会先把待生成补齐再走原 waiting 循环。
     rows = d.query_all(
         """SELECT id FROM publish_task_item
-           WHERE task_id=? AND status='waiting'
+           WHERE task_id=? AND status IN ('waiting', 'pending_generate')
            ORDER BY plan_time ASC, id ASC""",
         (task_id,))
     ids = [r["id"] for r in rows]
@@ -2614,6 +2641,112 @@ def _open_publish_session(account: dict):
     return session
 
 
+def _generate_pending_items(task_id: str, info) -> None:
+    """#待生成 v50：发布 worker 内先把本任务所有 pending_generate 明细的视频补齐。
+
+    生成与发布都在发布任务内完成——本函数即"先生成"阶段，跑完才进原发布循环。
+    流程：按项目分组统计缺口 → create_generate_task 入 generate 池（独立队列，
+    与 publish 池不互相阻塞）→ 轮询等生成任务终态 → 取该项目 idle 成品回填
+    video_id、成品标 occupied、明细转 waiting。生成失败/取消则明细标 failed。
+
+    取消语义（用户拍板 2026-12-18）：取消/暂停只改 task.status，明细状态保留
+    最后状态、成品占用保留。故本函数在检测到任务非 running 时直接返回，不改动
+    任何 pending_generate 明细；已生成的成品保持 idle 留在池里供后续复用。
+    """
+    d = get_db()
+    pending = d.query_all(
+        f"SELECT id, project_id FROM publish_task_item "
+        f"WHERE task_id=? AND status='{ITEM_STATUS_PENDING_GENERATE}'",
+        (task_id,))
+    if not pending:
+        return
+
+    task_row = d.query_one("SELECT status FROM publish_task WHERE id=?", (task_id,))
+    if not task_row or task_row["status"] != "running":
+        logger.info("[待生成] 任务 {} 非 running（{}），跳过生成阶段",
+                    task_id[:8], (task_row or {}).get("status"))
+        return
+
+    # 按项目统计缺口（一个项目一次生成，复用现有 create_generate_task 的可生成数校验）
+    gap_by_project: dict[str, int] = {}
+    for r in pending:
+        pid = r["project_id"]
+        gap_by_project[pid] = gap_by_project.get(pid, 0) + 1
+    logger.info("[待生成] 任务 {} 待补 {} 条，涉及 {} 个项目",
+                task_id[:8], len(pending), len(gap_by_project))
+
+    gen_jobs: list[tuple[str, str]] = []  # (generate_task_id, project_id)
+    for pid, gap in gap_by_project.items():
+        try:
+            raise_for_cancel(info)
+        except _TaskCancelled:
+            raise
+        try:
+            res = creation_service.create_generate_task(pid, gap)
+            gen_jobs.append((res["generate_task_id"], pid))
+            logger.info("[待生成] 项目 {} 提交生成 {} 条 → generate_task {}",
+                        str(pid)[:8], gap, res["generate_task_id"][:8])
+        except Exception as exc:  # noqa: BLE001 生成本身失败 → 该项目明细标失败，不卡住其它项目
+            logger.warning("[待生成] 项目 {} 生成提交失败：{}", str(pid)[:8], exc)
+            reason = f"自动生成失败：{exc}"
+            for r in pending:
+                if r["project_id"] == pid:
+                    d.update_by_id("publish_task_item", r["id"],
+                                   {"status": "failed", "fail_reason": reason})
+            _refresh_task_progress(task_id)
+
+    if not gen_jobs:
+        return
+
+    # 轮询等所有生成任务终态（generate 表 status：finished/failed/cancelled）
+    _TERMINAL = {"finished", "failed", "cancelled"}
+    while True:
+        try:
+            raise_for_cancel(info)
+        except _TaskCancelled:
+            raise
+        # 任务被取消/暂停 → 立即停手，明细保留 pending_generate，成品留在池里
+        cur = d.query_one("SELECT status FROM publish_task WHERE id=?", (task_id,))
+        if not cur or cur["status"] != "running":
+            logger.info("[待生成] 任务 {} 状态变为 {}，生成阶段停手",
+                        task_id[:8], (cur or {}).get("status"))
+            return
+        unfinished = [g for g in gen_jobs
+                      if (d.query_one("SELECT status FROM generate_task WHERE id=?", (g[0],)) or {}).get("status") not in _TERMINAL]
+        if not unfinished:
+            break
+        interruptible_sleep(1.0, info)
+
+    # 回填：每个项目把新生成的 idle 成品分配给该项目的 pending 明细
+    for gen_id, pid in gen_jobs:
+        gen_row = d.query_one("SELECT status, fail_count FROM generate_task WHERE id=?", (gen_id,))
+        item_ids = [r["id"] for r in pending if r["project_id"] == pid]
+        if (gen_row or {}).get("status") != "finished":
+            reason = f"自动生成未成功（状态 {gen_row.get('status') if gen_row else '未知'}）"
+            for iid in item_ids:
+                d.update_by_id("publish_task_item", iid,
+                               {"status": "failed", "fail_reason": reason})
+            logger.warning("[待生成] 项目 {} 生成任务 {} 未成功，{} 条明细标失败",
+                           str(pid)[:8], gen_id[:8], len(item_ids))
+            continue
+        videos = d.query_all(
+            "SELECT id FROM generated_video WHERE project_id=? AND status='idle' ORDER BY create_time",
+            (pid,))
+        filled = 0
+        for iid in item_ids:
+            if filled >= len(videos):
+                d.update_by_id("publish_task_item", iid,
+                               {"status": "failed", "fail_reason": "自动生成数量不足"})
+                continue
+            vid = videos[filled]["id"]
+            d.update_by_id("publish_task_item", iid,
+                           {"video_id": vid, "status": "waiting"})
+            d.execute("UPDATE generated_video SET status='occupied' WHERE id=?", (vid,))
+            filled += 1
+        logger.info("[待生成] 项目 {} 回填 {} / {} 条", str(pid)[:8], filled, len(item_ids))
+    _refresh_task_progress(task_id)
+
+
 def _publish_one_task(task_id: str, info) -> str:
     """task 维度 worker：按账号分组顺序执行 waiting 明细直到全部 done 或取消/暂停。
 
@@ -2674,6 +2807,15 @@ def _publish_one_task(task_id: str, info) -> str:
                          f"/ 总 {total}，用时 {_fmt_hms(_time.time() - start_ts)}")
 
     stop = False  # 取消/暂停后置 True，停止后续账号组
+
+    # #待生成 v50：发布前先补齐本任务所有待生成明细的视频（生成+发布都在本 worker 内）
+    # 必须在 while 循环之前——否则全为待生成明细时 rows 为空会直接 break，
+    # 任务被误判 failed。_TaskCancelled 不吞，交给 task_service 统一记 cancelled。
+    try:
+        _generate_pending_items(task_id, info)
+    except _TaskCancelled:
+        any_partial = True
+        return "partial"
 
     while not stop:
         try:
@@ -2977,7 +3119,9 @@ def retry_task(task_id: str) -> dict:
     _task_active = task["status"] == "running"
 
     failed_items = d.query_all(
-        "SELECT id, plan_time, video_id, retry_count FROM publish_task_item "
+        # #待生成 v50：多查 fail_reason——retry 要据此区分"现场生成失败"(回 pending_generate)
+        # 与"发布失败"(回 waiting)，不能只看 video_id 是否为空
+        "SELECT id, plan_time, video_id, retry_count, fail_reason FROM publish_task_item "
         "WHERE task_id=? AND status='failed' "
         # #fail-code（v49）：非空 fail_code = 永久失败（门店查不到/发布上限），
         # 手动重试也跳过——重跑必然再失败，白开浏览器（用户拍板 2026-12-12）
@@ -2999,13 +3143,18 @@ def retry_task(task_id: str) -> dict:
                     break
                 except ValueError:
                     continue
+        # #待生成 v50：现场生成失败的明细（fail_reason 带"自动生成"标记）复活回
+        # pending_generate 让 worker 重新生成；其余（发布失败）保持原逻辑回 waiting
+        # + 重新占成品。不能仅凭 video_id 空判定——老数据/视频目录模式也会空，会误伤。
+        is_gen_fail = str(it.get("fail_reason") or "").startswith(_PENDING_GEN_FAIL_PREFIX)
         if gap_ok:
-            # 复活：回 waiting，重新占成品，随后 dispatch_all_waiting 主动派发
             d.update_by_id("publish_task_item", it["id"], {
-                "status": "waiting", "fail_reason": None, "retry_count": 0,
+                "status": ITEM_STATUS_PENDING_GENERATE if is_gen_fail else "waiting",
+                "fail_reason": None, "retry_count": 0,
             })
-            d.execute("UPDATE generated_video SET status='occupied' WHERE id=?",
-                      (it["video_id"],))
+            if not is_gen_fail:
+                d.execute("UPDATE generated_video SET status='occupied' WHERE id=?",
+                          (it["video_id"],))
             retried += 1
         else:
             # 关闭：保留 failed 终态，释放成品，写明关闭原因
@@ -3016,8 +3165,9 @@ def retry_task(task_id: str) -> dict:
                 "fail_reason": reason,
                 "retry_count": (it["retry_count"] or 0) + 1,
             })
-            d.execute("UPDATE generated_video SET status='idle' WHERE id=?",
-                      (it["video_id"],))
+            if not is_gen_fail:
+                d.execute("UPDATE generated_video SET status='idle' WHERE id=?",
+                          (it["video_id"],))
             closed += 1
 
     # #bugfix：复活后必须主动 dispatch，否则等不到 worker。
