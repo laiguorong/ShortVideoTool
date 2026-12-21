@@ -377,6 +377,10 @@ def _run_one_round(task_id: str, info=None) -> str:
                     )
                 except Exception as exc:  # noqa: BLE001 单页失败视情况而定
                     logger.warning("[选品] task={} page={} 搜索失败: {}", task_id, page, exc)
+                    # 记录失败信息到执行记录 fail_reason（如 status_code=8 用户未登录），
+                    # 否则任务被当成"正常拉完"标 success，错误原因在界面不可见
+                    if not fail_reason:
+                        fail_reason = f"搜索第 {page} 页失败: {exc}"
                     if page == 1:
                         # 首页就失败 → 整个任务失败（账号 / 风控问题）
                         # 直接 raise 让 task_service 把状态标为 "failed"，日志已写入

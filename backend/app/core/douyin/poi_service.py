@@ -310,11 +310,16 @@ def _extract_poi_list(body: dict) -> list:
     """从响应里兜底找 POI 列表字段。"""
     if not isinstance(body, dict):
         return []
-    # status_code != 0 时不报错但跳过（接口拒签/限流时通常 status_code 非 0）
+    # status_code != 0 抛异常，让接口的 status_code/msg 传到上层写进执行记录 fail_reason
+    # （原来只打日志返回空列表，错误信息在任务层被当成"正常拉完"，界面看不到）
     if body.get("status_code") not in (None, 0):
+        status_code = body.get("status_code")
+        status_msg = body.get("status_msg")
         logger.warning("[poi-service] 接口返回 status_code={} msg={} keys={}",
-                        body.get("status_code"), body.get("status_msg"), list(body.keys()))
-        return []
+                       status_code, status_msg, list(body.keys()))
+        raise DouyinClientError(
+            f"抖音接口返回 status_code={status_code} msg={status_msg}"
+        )
     # 顶层：直找 list
     for k in _POI_LIST_KEYS:
         v = body.get(k)

@@ -478,6 +478,7 @@ function ShopTab({
               <th className="px-3 py-2.5 text-left font-medium" title="累计发布成功的视频数">发布次数</th>
               <th className="px-3 py-2.5 text-left font-medium">TOP SPU</th>
               <th className="px-3 py-2.5 text-left font-medium">创建时间</th>
+              <th className="px-3 py-2.5 text-left font-medium">更新时间</th>
               <th className="px-3 py-2.5 text-left font-medium">操作</th>
             </tr>
           </thead>
@@ -545,6 +546,7 @@ function ShopTab({
                     ) : '-'}
                   </td>
                   <td className="px-3 py-2 text-left text-xs text-muted-foreground">{shortTime(s.create_time)}</td>
+                  <td className="px-3 py-2 text-left text-xs text-muted-foreground" title={s.update_time || undefined}>{shortTime(s.update_time)}</td>
                   <td className="px-3 py-2 text-left">
                     <Button
                       size="sm"
@@ -561,7 +563,7 @@ function ShopTab({
               )
             })}
             {data.list.length === 0 && (
-              <tr><td colSpan={8} className="px-4 py-12 text-center text-muted-foreground">
+              <tr><td colSpan={11} className="px-4 py-12 text-center text-muted-foreground">
                 暂无门店，请先创建拉取任务
               </td></tr>
             )}
@@ -608,6 +610,7 @@ export function SelectionPage() {
     ['commission_rate', '佣金率'],
     ['city', '城市'],
     ['create_time', '创建时间'],
+    ['update_time', '更新时间'],
   ]
 
   const triggerRefresh = () => {
