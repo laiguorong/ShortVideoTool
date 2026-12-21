@@ -3192,6 +3192,31 @@ def retry_task(task_id: str) -> dict:
 
 # ---------- 发布记录（F-06） ----------
 
+def resolve_record_video_path(raw: str) -> tuple[str, bool]:
+    """解析发布记录的 video_local_path → (绝对路径, 文件是否存在)。
+
+    与 GET /publish/records/{id}/abs-path 共用同一套判定，避免列表「预览」按钮
+    与真实文件状态不一致。兼容：
+      • 相对路径（项目模式）以 data_dir 为基准；
+      • 视频目录模式下发布后文件被移入 _published/ 子目录的兼容查找。
+    """
+    from pathlib import Path
+    from app.services.setting_service import get_data_dir
+    if not raw:
+        return "", False
+    p = Path(raw)
+    if not p.is_absolute():
+        p = get_data_dir() / p
+    if p.exists():
+        return str(p), True
+    parent, name = p.parent, p.name
+    if parent.name != "_published":
+        candidate = parent / "_published" / name
+        if candidate.exists():
+            return str(candidate), True
+    return str(p), False
+
+
 def list_records(account_id: str = "", shop_id: str = "", project_id: str = "",
                  start_time: str = "", end_time: str = "", page: int = 1, page_size: int = 20,
                  keyword: str = "") -> dict:
@@ -3223,7 +3248,7 @@ def list_records(account_id: str = "", shop_id: str = "", project_id: str = "",
         where += " AND (r.publish_title LIKE ? OR r.intro_snapshot LIKE ? OR r.account_snapshot LIKE ? OR r.shop_snapshot LIKE ?)"
         kw = f"%{keyword}%"
         params.extend([kw, kw, kw, kw])
-    return d.query_page(
+    result = d.query_page(
         f"""SELECT r.*, t.title AS project_title,
                    i.plan_time AS plan_time, i.status AS item_status, i.fail_reason AS item_fail_reason
             FROM publish_record r
@@ -3231,6 +3256,10 @@ def list_records(account_id: str = "", shop_id: str = "", project_id: str = "",
             LEFT JOIN publish_task_item i ON i.id = r.task_item_id
             {where} ORDER BY r.publish_time DESC""",
         tuple(params), page, page_size)
+    # 预览按钮按文件是否存在显示（删除已发布成品后路径快照仍在、文件已删）
+    for row in result["list"]:
+        _, row["video_exists"] = resolve_record_video_path(row["video_local_path"] or "")
+    return result
 
 
 def export_records(filters: dict, out_path: str) -> str:

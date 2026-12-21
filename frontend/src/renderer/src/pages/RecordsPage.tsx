@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { publishApi, type PublishRecord } from '@/api/publish'
-import { fileUrl } from '@/api/client'
+import { getBaseUrl } from '@/api/client'
 import { revealFile } from '@/api/locate'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
@@ -17,8 +17,11 @@ function RecordPreviewDialog({ record, open, onOpenChange }: {
 
   useEffect(() => {
     let alive = true
-    if (open && record?.video_local_path) {
-      fileUrl(record.video_local_path.replace(/\\/g, '/')).then((u) => { if (alive) setSrc(u) })
+    // 按 record_id 走后端取视频流：目录模式的本地绝对路径经 /files/ 会被白名单拒绝
+    if (open && record) {
+      getBaseUrl().then((base) => {
+        if (alive) setSrc(`${base}/publish/records/${encodeURIComponent(record.id)}/video`)
+      })
     } else setSrc('')
     return () => { alive = false }
   }, [open, record])
@@ -133,10 +136,10 @@ export function RecordsPage() {
                           浏览
                         </Button>
                       )}
-                      {!!r.video_local_path && (
+                      {r.video_exists === true && (
                         <Button variant="outline" size="sm" onClick={() => setPreviewRecord(r)}>预览</Button>
                       )}
-                      {window.electronAPI && (
+                      {window.electronAPI && r.video_exists === true && (
                         <Button variant="outline" size="sm"
                           onClick={() => revealFile(`/publish/records/${r.id}/abs-path`, '成品文件不存在')}>定位</Button>
                       )}

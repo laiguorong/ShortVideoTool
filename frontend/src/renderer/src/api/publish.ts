@@ -77,6 +77,8 @@ export interface PublishRecord {
   project_id: string
   video_id: string
   video_local_path: string
+  /** 本地视频文件是否仍存在（删除已发布成品后路径快照仍在、文件已删） */
+  video_exists?: boolean
   online_video_id: string | null
   create_time: string
   intro_snapshot?: string | null

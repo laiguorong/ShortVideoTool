@@ -11,7 +11,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.models.common import ok, PageQuery
@@ -198,8 +198,6 @@ def export_records(req: ExportRecordsRequest):
 @router.get("/records/{record_id}/abs-path", summary="发布记录视频绝对路径（兼容两种模式）")
 def get_record_abs_path(record_id: str):
     """按 record_id 读 publish_record.video_local_path，统一返回 abs_path + exists。"""
-    from pathlib import Path
-    from app.services.setting_service import get_data_dir
     from app.db import get_db
     d = get_db()
     row = d.query_one(
@@ -210,18 +208,28 @@ def get_record_abs_path(record_id: str):
     raw = row["video_local_path"] or ""
     if not raw:
         raise HTTPException(status_code=404, detail="该记录无本地视频路径")
-    p = Path(raw)
-    if not p.is_absolute():
-        p = get_data_dir() / raw
-    if p.exists():
-        return ok({"abs_path": str(p), "exists": True})
-    parent = p.parent
-    name = p.name
-    if parent.name != "_published":
-        candidate = parent / "_published" / name
-        if candidate.exists():
-            return ok({"abs_path": str(candidate), "exists": True})
-    return ok({"abs_path": str(p), "exists": False})
+    abs_path, exists = publish_service.resolve_record_video_path(raw)
+    return ok({"abs_path": abs_path, "exists": exists})
+
+
+@router.get("/records/{record_id}/video", summary="发布记录本地视频流（兼容项目/目录模式）")
+def get_record_video(record_id: str, request: Request):
+    """按 record_id 返回视频流并支持 Range，供预览弹窗直接播放。
+
+    目录模式视频在用户本地绝对路径，走 /files/ 会被白名单拒绝；此处按 ID
+    由后端解析真实路径，项目模式与目录模式统一可用。文件不存在返回 404。
+    """
+    from pathlib import Path
+    from app.db import get_db
+    from app.api.files import file_response_with_range
+    d = get_db()
+    row = d.query_one("SELECT video_local_path FROM publish_record WHERE id=?", (record_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="发布记录不存在")
+    abs_path, exists = publish_service.resolve_record_video_path(row["video_local_path"] or "")
+    if not exists:
+        raise HTTPException(status_code=404, detail="视频文件不存在")
+    return file_response_with_range(Path(abs_path), request)
 
 
 # ---------- #413 视频简介 + 项目-门店绑定（#publish-contract：由 publish_intro 合并入发布域） ----------

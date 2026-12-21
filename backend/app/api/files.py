@@ -103,6 +103,15 @@ def get_file(rel_path: str, request: Request):
     if not file_path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    return file_response_with_range(file_path, request)
+
+
+def file_response_with_range(file_path: Path, request: Request):
+    """按真实绝对路径构造文件响应并支持 Range。
+
+    /files/ 路由与发布记录视频流接口共用，避免两处 Range 逻辑漂移。
+    调用方需自行完成路径校验与文件存在判断。
+    """
     media_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
     size = file_path.stat().st_size
     rng = _parse_range(request.headers.get("range", ""), size)
@@ -115,8 +124,8 @@ def get_file(rel_path: str, request: Request):
     # _stream_file 严格按闭区间读到 remaining=0，确保 yield 字节数 == Content-Length，
     # 避免大文件流式途中断导致 ERR_CONTENT_LENGTH_MISMATCH。
     return StreamingResponse(
-    _stream_file(file_path, start, end), status_code=206, media_type=media_type,
-    headers={
+        _stream_file(file_path, start, end), status_code=206, media_type=media_type,
+        headers={
             "Content-Range": f"bytes {start}-{end}/{size}",
             "Accept-Ranges": "bytes",
             "Content-Length": str(end - start + 1),
