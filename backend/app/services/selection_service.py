@@ -87,7 +87,8 @@ _SHOP_SORT_COLS = {
 
 def create_task(task_name: str, keyword: str, cities: list[str],
                 account_id: str, interval: dict,
-                shop_name_pattern: str = "", city_pattern: str = "") -> dict:
+                shop_name_pattern: str = "", city_pattern: str = "",
+                auto_remove_added: bool = False) -> dict:
     """创建选品拉取任务。"""
     db = get_db()
     cities_json = json.dumps(cities or [], ensure_ascii=False)
@@ -105,6 +106,7 @@ def create_task(task_name: str, keyword: str, cities: list[str],
         "interval_config": interval_json,
         "shop_name_pattern": shop_name_pattern.strip(),
         "city_pattern": city_pattern.strip(),
+        "auto_remove_added": 1 if auto_remove_added else 0,
         "status": "enabled",
         "last_run_time": None,
         "next_run_time": None,
@@ -164,7 +166,8 @@ def update_task(task_id: str, task_name: str | None = None,
                 account_id: str | None = None,
                 interval: dict | None = None,
                 shop_name_pattern: str | None = None,
-                city_pattern: str | None = None) -> dict:
+                city_pattern: str | None = None,
+                auto_remove_added: bool | None = None) -> dict:
     """编辑任务（仅更新传入项，触发调度重置）。"""
     db = get_db()
     row = db.query_one("SELECT id FROM shop_pull_task WHERE id=? AND deleted=0", (task_id,))
@@ -193,6 +196,8 @@ def update_task(task_id: str, task_name: str | None = None,
         updates["shop_name_pattern"] = shop_name_pattern.strip()
     if city_pattern is not None:
         updates["city_pattern"] = city_pattern.strip()
+    if auto_remove_added is not None:
+        updates["auto_remove_added"] = 1 if auto_remove_added else 0
 
     if updates:
         fill_common_fields(updates, is_insert=False)
@@ -293,6 +298,8 @@ def _run_one_round(task_id: str, info=None) -> str:
     keyword = task["keyword"]
     # cities 字段保留 DB 列兼容旧任务，但已不再用于过滤（#406：仅拉 CPS 全量）
     account_id = task["account_id"]
+    # v50：自动移除加库标记开关（旧行默认 0，行为不变）
+    auto_remove_added = bool(task.get("auto_remove_added"))
     # 正则预编译（创建/编辑时已校验；这里兜底容错：非法正则视为不过滤）
     try:
         shop_re = _compile_pattern(task.get("shop_name_pattern") or "", "店名正则")
@@ -432,7 +439,7 @@ def _run_one_round(task_id: str, info=None) -> str:
                     shop_dict = poi_service.merge_poi_to_shop_dict(poi, detail)
 
                     try:
-                        action, _ = _upsert_shop(shop_dict)
+                        action, _ = _upsert_shop(shop_dict, auto_remove_added=auto_remove_added)
                     except Exception as exc:  # noqa: BLE001 单条 POI 写入失败不阻塞其他
                         logger.error("[选品] task={} poi={} 入库失败: {}", task_id, poi_id, exc)
                         continue
@@ -528,7 +535,7 @@ def _get_shop_columns() -> set[str]:
 _SHOP_COLS_CACHE: set[str] | None = None
 
 
-def _upsert_shop(shop: dict) -> tuple[str, str]:
+def _upsert_shop(shop: dict, auto_remove_added: bool = False) -> tuple[str, str]:
     """门店增量入库（按 poi_id 幂等）。
 
     三层更新策略（保护历史数据）：
@@ -536,6 +543,10 @@ def _upsert_shop(shop: dict) -> tuple[str, str]:
     2. metric_fields：销售/佣金指标（is_cps/spu_count/total_gmv 等）—— 仅在非 None 时写入；
     3. detail_fields：cps/detail/v2 详情维度（take_rate_*/platform_*/total_commission 等）——
        仅当 detail_fetched=1 时写入（避免被 None 覆盖历史详情）。
+
+    v50 自动移除加库标记：auto_remove_added=True 且本次拉到 is_cps != 1 且门店已加库 →
+    在更新分支顺带把 is_added_to_library 归 0、added_time 清空（仅动更新路径，
+    新入库门店本来就是未加库）。
 
     返回:
         (action, shop_id) —— action ∈ {"new", "update"}
@@ -550,7 +561,8 @@ def _upsert_shop(shop: dict) -> tuple[str, str]:
     valid_cols = _get_shop_columns()
     shop = {k: v for k, v in shop.items() if k in valid_cols}
 
-    existing = db.query_one("SELECT id FROM shop WHERE poi_id=?", (poi_id,))
+    existing = db.query_one(
+        "SELECT id, is_added_to_library FROM shop WHERE poi_id=?", (poi_id,))
 
     # === 1. base 字段（总是更新）===
     base_fields = {col: shop.get(col) for col in _SHOP_BASE_COLS if col in shop}
@@ -594,6 +606,12 @@ def _upsert_shop(shop: dict) -> tuple[str, str]:
             updates[k] = default
 
     if existing:
+        # v50 自动移除加库标记：勾选 + 本次无佣金 + 原已加库 → 更新时顺带取消加库
+        no_commission = shop.get("is_cps") != 1
+        if auto_remove_added and no_commission and existing.get("is_added_to_library") == 1:
+            updates["is_added_to_library"] = 0
+            updates["added_time"] = None
+            logger.info("[选品] 自动移除加库标记 poi={}（无佣金且已加库）", poi_id[:8])
         fill_common_fields(updates, is_insert=False)
         db.update_by_id("shop", existing["id"], updates)
         return "update", existing["id"]

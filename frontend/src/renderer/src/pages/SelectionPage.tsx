@@ -32,6 +32,7 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
   const [accountId, setAccountId] = useState('')
   const [shopNamePattern, setShopNamePattern] = useState('')
   const [cityPattern, setCityPattern] = useState('')
+  const [autoRemoveAdded, setAutoRemoveAdded] = useState(false)
   const [intervalType, setIntervalType] = useState<'minute' | 'hour' | 'daily'>('hour')
   const [intervalValue, setIntervalValue] = useState(6)
   const [intervalTime, setIntervalTime] = useState('09:00')
@@ -49,6 +50,7 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
         setAccountId(editTarget.account_id)
         setShopNamePattern(editTarget.shop_name_pattern || '')
         setCityPattern(editTarget.city_pattern || '')
+        setAutoRemoveAdded(!!editTarget.auto_remove_added)
         const iv = editTarget.interval
         setIntervalType((iv.type as typeof intervalType) || 'hour')
         if (iv.type === 'daily') setIntervalTime(iv.time || '09:00')
@@ -57,7 +59,7 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
         setAccountId(r.list[0].id)
         // 重置其它字段（防止上次打开残留）
         setName(''); setKeyword('')
-        setShopNamePattern(''); setCityPattern('')
+        setShopNamePattern(''); setCityPattern(''); setAutoRemoveAdded(false)
         setIntervalType('hour'); setIntervalValue(6); setIntervalTime('09:00')
       }
     }).catch((e) => console.warn('[Selection] 请求失败:', e))
@@ -84,6 +86,7 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
         interval,
         shop_name_pattern: shopNamePattern.trim(),
         city_pattern: cityPattern.trim(),
+        auto_remove_added: autoRemoveAdded,
       }
       if (editTarget) {
         await selectionApi.updateTask(editTarget.id, body)
@@ -95,7 +98,7 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
       onOpenChange(false)
       if (!editTarget) {
         setName(''); setKeyword('')
-        setShopNamePattern(''); setCityPattern('')
+        setShopNamePattern(''); setCityPattern(''); setAutoRemoveAdded(false)
       }
       onCreated()
     } catch (e) {
@@ -172,6 +175,17 @@ function CreateTaskDialog({ open, onOpenChange, onCreated, editTarget }: {
             <p className="mt-1 text-xs text-muted-foreground">匹配 POI 城市（中文），空=全部。</p>
           </div>
         </div>
+        {/* v50：自动移除加库标记开关 */}
+        <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2.5 text-sm">
+          <input type="checkbox" className="h-4 w-4 accent-primary"
+            checked={autoRemoveAdded} onChange={(e) => setAutoRemoveAdded(e.target.checked)} />
+          <span>
+            自动移除加库标记
+            <span className="ml-1 text-xs text-muted-foreground">
+              （拉取时若门店无佣金且已加库，更新门店信息时自动取消加库）
+            </span>
+          </span>
+        </label>
         <div>
           <label className="mb-1 block text-sm font-medium">执行时间间隔</label>
           <div className="flex items-center gap-2">

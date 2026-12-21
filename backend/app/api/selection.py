@@ -42,6 +42,7 @@ def create_task(body: CreateShopPullTaskRequest):
     interval=body.interval.model_dump(),
     shop_name_pattern=body.shop_name_pattern,
     city_pattern=body.city_pattern,
+    auto_remove_added=body.auto_remove_added,
     )
     return ok(task)
 

@@ -23,6 +23,8 @@ export interface ShopPullTask {
   /** v37：正则过滤（任务 #407） */
   shop_name_pattern?: string
   city_pattern?: string
+  /** v50：自动移除加库标记（无佣金且已加库时更新门店顺带取消加库） */
+  auto_remove_added: boolean
 }
 
 /** 任务执行日志。 */
@@ -132,6 +134,7 @@ export const selectionApi = {
     interval: IntervalConfig
     shop_name_pattern?: string
     city_pattern?: string
+    auto_remove_added?: boolean
   }): Promise<ShopPullTask> => {
     const r = await request<ApiResp<ShopPullTask>>('/selection/tasks', {
       method: 'POST',
@@ -160,6 +163,7 @@ export const selectionApi = {
     interval: IntervalConfig
     shop_name_pattern: string
     city_pattern: string
+    auto_remove_added: boolean
   }>): Promise<ShopPullTask> => {
     const r = await request<ApiResp<ShopPullTask>>(`/selection/tasks/${id}`, {
       method: 'PATCH',

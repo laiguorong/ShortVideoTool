@@ -1000,6 +1000,17 @@ MIGRATIONS: list[tuple[int, str]] = [
         -- DDL block 仅注释，幂等补列在 _apply_v49。
         """,
     ),
+    (
+        50,
+        """
+        -- ============ v50 #auto-remove-added 拉取任务自动移除加库标记开关 ============
+        -- 新增 shop_pull_task.auto_remove_added INTEGER NOT NULL DEFAULT 0
+        --   1 = 拉取时若门店无佣金（本次拉到 is_cps != 1）且已加库（is_added_to_library=1），
+        --       在更新该门店信息时顺带取消加库（is_added_to_library=0 + added_time=NULL）
+        --   0 = 不自动移除加库标记（存量任务默认，行为零变化）
+        -- DDL block 仅注释，幂等补列在 _apply_v50。
+        """,
+    ),
 ]
 
 
@@ -1052,6 +1063,8 @@ def migrate(database) -> int:
             _apply_v48(database)
         elif version == 49:
             _apply_v49(database)
+        elif version == 50:
+            _apply_v50(database)
         else:
             database.executescript(ddl)
         database.set_user_version(version)
@@ -1076,6 +1089,19 @@ def _ensure_critical_columns(database) -> None:
             logger.warning("[migration] 兜底补 share_import_task.type 列（v43 静默失败修复）")
         except Exception:  # noqa: BLE001
             pass  # 列已存在或其他原因，不影响主流程
+
+    # v50 开发期旧列名兼容：已跑过旧 v50 的库 user_version=50，_apply_v50 不再执行，
+    # 这里每次启动兜底把 auto_unlist 改名为 auto_remove_added（保留原值）。
+    if (_has_table(database, "shop_pull_task")
+            and _has_column(database, "shop_pull_task", "auto_unlist")
+            and not _has_column(database, "shop_pull_task", "auto_remove_added")):
+        try:
+            database.execute(
+                "ALTER TABLE shop_pull_task RENAME COLUMN auto_unlist TO auto_remove_added")
+            from loguru import logger
+            logger.warning("[migration] 兜底改名 shop_pull_task.auto_unlist → auto_remove_added")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _has_table(database, name: str) -> bool:
@@ -1773,4 +1799,26 @@ def _apply_v49(database) -> None:
     if not _has_column(database, "publish_task_item", "fail_code"):
         database.execute(
             "ALTER TABLE publish_task_item ADD COLUMN fail_code TEXT"
+        )
+
+
+def _apply_v50(database) -> None:
+    """v50：拉取任务自动移除加库标记开关 shop_pull_task.auto_remove_added。
+
+    INTEGER NOT NULL DEFAULT 0：
+      1 = 拉取时若门店无佣金且已加库，更新门店时顺带取消加库；
+      0 = 不动加库标记（存量任务迁移后行为零变化）。
+
+    兼容：开发期已跑过旧 v50（列名 auto_unlist）的库，先 RENAME 到新名，保留原值。
+    """
+    if not _has_table(database, "shop_pull_task"):
+        return
+    if (_has_column(database, "shop_pull_task", "auto_unlist")
+            and not _has_column(database, "shop_pull_task", "auto_remove_added")):
+        database.execute(
+            "ALTER TABLE shop_pull_task RENAME COLUMN auto_unlist TO auto_remove_added")
+    if not _has_column(database, "shop_pull_task", "auto_remove_added"):
+        database.execute(
+            "ALTER TABLE shop_pull_task "
+            "ADD COLUMN auto_remove_added INTEGER NOT NULL DEFAULT 0"
         )

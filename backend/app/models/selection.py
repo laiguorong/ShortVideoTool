@@ -32,6 +32,10 @@ class CreateShopPullTaskRequest(BaseModel):
     # v37：正则过滤（任务 #407）。空=不过滤。
     shop_name_pattern: str = Field(default="", description="店名正则（如 ^.*?火锅.*?$），空=不过滤")
     city_pattern: str = Field(default="", description="城市正则（如 ^.*?北京.*?$），空=不过滤")
+    auto_remove_added: bool = Field(
+        default=False,
+        description="自动移除加库标记：拉取时若门店无佣金且已加库，更新门店信息时顺带取消加库",
+    )
 
 
 class UpdateShopPullTaskRequest(BaseModel):
@@ -43,6 +47,7 @@ class UpdateShopPullTaskRequest(BaseModel):
     interval: IntervalConfig | None = None
     shop_name_pattern: str | None = None
     city_pattern: str | None = None
+    auto_remove_added: bool | None = None
 
 
 class ToggleRequest(BaseModel):

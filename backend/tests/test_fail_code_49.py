@@ -59,7 +59,8 @@ def test_v49_migrate_adds_fail_code_column():
     db = db_module.db
     # 回退到 v48：删列重建表代价大，直接验证 _apply_v49 幂等路径 + migrate 分支
     assert "fail_code" in _columns(db, "publish_task_item"), "v49 未加 fail_code 列"
-    assert db.user_version() == 49, f"user_version 应为 49，实际 {db.user_version()}"
+    # 后续迁移（v50 auto_remove_added）已就位，断言下界而非精确版本
+    assert db.user_version() >= 49, f"user_version 应 >= 49，实际 {db.user_version()}"
 
 
 def test_v49_idempotent():
