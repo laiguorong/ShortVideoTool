@@ -185,9 +185,14 @@ async function main() {
     fs.mkdirSync(dest, { recursive: true });
     log(`解压到 ${dest}...`);
     if (process.platform === 'win32') {
+      // 不用 Expand-Archive：PS5.1 + Archive 模块 1.2.5 会误调不存在的
+      // ExtractToDirectory(zip, dest, overwrite) 三参数重载而失败，且属非终止错误
+      // （退出码仍 0）会被误判成功。改用 .NET 两参数重载 + ErrorActionPreference='Stop'。
       execSync(
         `powershell -NoProfile -ExecutionPolicy Bypass -Command ` +
-        `"Expand-Archive -Force -Path '${tmpZip}' -DestinationPath '${dest}'"`,
+        `"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
+        `if (Test-Path '${dest}') { Remove-Item '${dest}' -Recurse -Force }; ` +
+        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${tmpZip}', '${dest}')"`,
         { stdio: 'inherit' }
       );
     } else {
