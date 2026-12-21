@@ -1011,6 +1011,15 @@ MIGRATIONS: list[tuple[int, str]] = [
         -- DDL block 仅注释，幂等补列在 _apply_v50。
         """,
     ),
+    (
+        51,
+        """
+        -- ============ v51 成品状态机：新增 published 终态 ============
+        -- generated_video.status 增加 'published'（已发布，可删终态）。
+        -- occupied 退为发布流程中的临时锁定态，仅 waiting/publishing 期间持有。
+        -- status 为无约束文本字段，无需改表结构；历史回填在 _apply_v51。
+        """,
+    ),
 ]
 
 
@@ -1065,6 +1074,8 @@ def migrate(database) -> int:
             _apply_v49(database)
         elif version == 50:
             _apply_v50(database)
+        elif version == 51:
+            _apply_v51(database)
         else:
             database.executescript(ddl)
         database.set_user_version(version)
@@ -1822,3 +1833,24 @@ def _apply_v50(database) -> None:
             "ALTER TABLE shop_pull_task "
             "ADD COLUMN auto_remove_added INTEGER NOT NULL DEFAULT 0"
         )
+
+
+def _apply_v51(database) -> None:
+    """v51：成品状态机新增 published 终态，回填历史已成功发布的成品。
+
+    发布成功此前不改写 generated_video.status，导致已发布成品长期停在 occupied、
+    无法删除。本迁移把「仍为 occupied 且已有成功发布记录」的成品回填为 published：
+      • occupied 退为发布流程中的临时锁定态（仅 waiting/publishing 期间持有）；
+      • published 为可删终态，不再参与后续发布分配。
+
+    回填条件严格限定：必须有 status='success' 的 publish_record。发布失败/取消
+    释放后是 idle，不会被误改；仍占用但无成功记录的（排期中/发布中）保持 occupied。
+    """
+    if not _has_table(database, "generated_video") or not _has_table(database, "publish_record"):
+        return
+    database.execute(
+        """UPDATE generated_video SET status='published'
+           WHERE status='occupied'
+             AND EXISTS (SELECT 1 FROM publish_record r
+                         WHERE r.video_id=generated_video.id AND r.status='success')"""
+    )

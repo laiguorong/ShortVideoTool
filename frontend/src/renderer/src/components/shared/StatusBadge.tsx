@@ -31,6 +31,7 @@ export const STATUS_LABEL: Record<string, string> = {
   // 成品视频
   idle: '未占用',
   occupied: '已占用',
+  published: '已发布',
   // 发布记录
   removed: '已删除',
   // 素材文件
@@ -62,6 +63,7 @@ const STATUS_MAP: Record<string, { variant: 'success' | 'info' | 'warning' | 'da
   draft: { variant: 'neutral' },
   idle: { variant: 'success' },
   occupied: { variant: 'info' },
+  published: { variant: 'success' },
   removed: { variant: 'neutral' },
   missing: { variant: 'danger' },
 }

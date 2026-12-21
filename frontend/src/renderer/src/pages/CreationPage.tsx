@@ -2185,6 +2185,9 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
   }
 
+  // 成品状态机：idle（空闲）/ published（已发布）可删；occupied 为发布锁定态不可删
+  const isDeletable = (v: GeneratedVideo) => v.status === 'idle' || v.status === 'published'
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* #78：查询条件已移至页面顶部页签行，此处仅保留表格 */}
@@ -2192,15 +2195,15 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-border text-left text-xs text-muted-foreground">
-              {/* #350/#353/#357：列头多选框（全选/取消全选当前页；#353 只勾选 status==='idle' 可删项；#357 无可删项时不视为全选） */}
+              {/* #350/#353/#357：列头多选框（全选/取消全选当前页；只勾选可删项（空闲/已发布）；无可删项时不视为全选） */}
               <th className="w-10 px-4 py-2.5">
                 <input type="checkbox" className="h-4 w-4 accent-blue-600"
                   checked={(() => {
-                    const deletable = data.list.filter((v) => v.status === 'idle')
+                    const deletable = data.list.filter(isDeletable)
                     return deletable.length > 0 && deletable.every((v) => checkedIds.has(v.id))
                   })()}
                   onChange={(e) => {
-                    if (e.target.checked) onCheckedChange(new Set(data.list.filter((v) => v.status === 'idle').map((v) => v.id)))
+                    if (e.target.checked) onCheckedChange(new Set(data.list.filter(isDeletable).map((v) => v.id)))
                     else onCheckedChange(new Set())
                   }} />
               </th>
@@ -2217,11 +2220,11 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
           <tbody>
             {data.list.map((v) => (
               <tr key={v.id} className="border-b border-border last:border-0 hover:bg-muted/50">
-                {/* #350：行首多选框；仅未占用可勾选（后端按 status 二次校验） */}
+                {/* #350：行首多选框；仅可删项（空闲/已发布）可勾选，occupied 锁定态禁用（后端按 status 二次校验） */}
                 <td className="px-4 py-2.5">
                   <input type="checkbox" className="h-4 w-4 accent-blue-600"
                     checked={checkedIds.has(v.id)}
-                    disabled={v.status !== 'idle'}
+                    disabled={!isDeletable(v)}
                     onChange={(e) => {
                       const next = new Set(checkedIds)
                       if (e.target.checked) next.add(v.id)
@@ -2254,7 +2257,7 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
                         定位
                       </Button>
                     )}
-                    {v.status === 'idle' && (
+                    {isDeletable(v) && (
                       <Button variant="outline" size="sm" className="!text-danger" onClick={() => setDeleteTarget(v)}>删除</Button>
                     )}
                   </div>
@@ -2270,7 +2273,9 @@ function VideosTab({ projectId, status, refreshTrigger, onLoaded, checkedIds, on
       <div className="px-4"><Pagination page={page} pageSize={pageSize} total={data.total} onChange={setPage}
         onPageSizeChange={(s) => { setPageSize(s); setPage(1) }} /></div>
       <ConfirmDialog open={!!deleteTarget} onOpenChange={(v) => !v && setDeleteTarget(null)} title="删除成品" danger
-        content={`确定删除成品「${deleteTarget?.file_path.split('/').pop()}」？删除后对应组合释放，可重新生成。`}
+        content={deleteTarget?.status === 'published'
+          ? `成品「${deleteTarget.file_path.split('/').pop()}」已发布。删除会同时删除本地视频文件，发布记录保留但记录内的预览/定位将失效，操作不可恢复。确定继续？`
+          : `确定删除成品「${deleteTarget?.file_path.split('/').pop()}」？删除后对应组合释放，可重新生成。`}
         onConfirm={async () => {
           if (!deleteTarget) return
           try {
@@ -2311,8 +2316,10 @@ export function CreationPage() {
   const [videoStatus, setVideoStatus] = useState('')
   // 页面级刷新按钮 loading 状态：项目 tab 走下方 ProjectsTab 内 load，loading 由 onLoaded 回调关闭
   const [refreshing, setRefreshing] = useState(false)
-  // #350：成品视频批量删除已选项（仅未发布可删，由后端按 status=occupied 校验）
+  // #350：成品视频批量删除已选项（仅空闲/已发布可删，由后端按 status 二次校验）
   const [videosChecked, setVideosChecked] = useState<Set<string>>(new Set())
+  // 批量删除二次确认弹窗开关
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
   /** 批量删除已选成品：并发调单条 deleteVideo，统计成功/失败 */
   const doBatchDeleteVideos = async () => {
     if (videosChecked.size === 0) return
@@ -2408,6 +2415,7 @@ export function CreationPage() {
               <option value="">全部占用状态</option>
               <option value="idle">未占用</option>
               <option value="occupied">已占用</option>
+              <option value="published">已发布</option>
             </select>
           </div>
         )}
@@ -2418,13 +2426,13 @@ export function CreationPage() {
           <Button size="sm" variant="outline" className="ml-auto"
             onClick={() => setCreateOpen(true)}>新建项目</Button>
         ) : (
-          /* #350：顶部右侧批量删除按钮（仅未发布可删） */
+          /* #350：顶部右侧批量删除按钮（仅空闲/已发布可删） */
           <div className="ml-auto flex items-center gap-2">
             {videosChecked.size > 0 && (
               <span className="text-sm text-muted-foreground">已选 {videosChecked.size} 项</span>
             )}
             <Button size="sm" variant="outline" className="!text-danger" disabled={videosChecked.size === 0}
-              onClick={doBatchDeleteVideos}>
+              onClick={() => setBatchDeleteOpen(true)}>
               删除
             </Button>
           </div>
@@ -2620,6 +2628,10 @@ export function CreationPage() {
           } catch (e) { toast((e as Error).message, 'error') }
           finally { setDeleting(false) }
         }} />
+      {/* 成品视频批量删除二次确认 */}
+      <ConfirmDialog open={batchDeleteOpen} onOpenChange={setBatchDeleteOpen} title="批量删除成品" danger
+        content={`确定删除选中的 ${videosChecked.size} 个成品？本地视频文件将一并删除，对应组合释放；若含已发布成品，发布记录保留但记录内的预览/定位将失效。操作不可恢复。`}
+        onConfirm={doBatchDeleteVideos} />
       {promptDialog}
       {/* #428：新建项目弹窗——标题 + 画幅四边形选择 */}
       <Dialog open={createOpen} onOpenChange={(o) => {

@@ -2660,13 +2660,17 @@ def _attach_publish_info(d, row: dict) -> None:
 
 
 def delete_generated_video(video_id: str, keep_file: bool) -> None:
-    """删除未占用成品（F-04-R15：组合键释放）。"""
+    """删除成品（F-04-R15：组合键释放）。
+
+    状态机：idle（空闲）/ published（已发布终态）可删；
+    occupied 为发布流程中的临时锁定态，禁止删除。
+    """
     d = get_db()
     row = d.query_one("SELECT * FROM generated_video WHERE id=?", (video_id,))
     if not row:
         raise HTTPException(status_code=404, detail="成品不存在")
-    if row["status"] == "occupied":
-        raise ValueError("成品已被发布占用，需先取消对应发布明细")
+    if row["status"] not in ("idle", "published"):
+        raise ValueError("成品正在发布中（已占用），不可删除")
     if not keep_file:
         (get_data_dir() / row["file_path"]).unlink(missing_ok=True)
     d.execute("DELETE FROM generated_video WHERE id=?", (video_id,))

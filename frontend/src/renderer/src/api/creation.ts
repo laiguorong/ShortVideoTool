@@ -84,7 +84,7 @@ export interface GeneratedVideo {
   file_path: string
   file_size: number | null
   duration_ms: number | null
-  status: 'idle' | 'occupied'
+  status: 'idle' | 'occupied' | 'published'
   dedup_params_json: string | null
   project_title?: string | null
   create_time: string

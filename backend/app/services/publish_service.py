@@ -2527,6 +2527,11 @@ def _publish_one_item_inner(item_id: str, info, session=None) -> str:
                     # #publish-count：发布成功后门店 publish_count +1
                     # （项目模式用 shop.id、video_dir 模式按 shop.name 反查；详见 _inc_shop_publish_count）
                     _inc_shop_publish_count(d, is_video_dir, shop)
+                    # #成品状态机：发布成功 → 项目模式成品由 occupied 转 published（可删终态，
+                    # 不再参与后续分配）。video_dir 模式 item.video_id 为空，无成品记录可改。
+                    if item.get("video_id"):
+                        d.execute("UPDATE generated_video SET status='published' WHERE id=?",
+                                  (item["video_id"],))
                     d.update_by_id("publish_task_item", item_id, {
                         "status": "success", "publish_record_id": record_id,
                         "fail_reason": None, "fail_code": None})
